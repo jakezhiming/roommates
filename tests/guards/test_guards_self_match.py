@@ -211,10 +211,12 @@ def test_kill_switches(env):
 
 @pytest.mark.skipif(not shutil.which("pgrep"), reason="pgrep not installed")
 def test_the_trap_is_real():
-    """The gotcha itself, on this machine: `bash -c` holding a pattern finds its own shell, and the
-    bracketed pattern does not. Only pgrep (read-only) is run."""
+    """The gotcha itself, on this machine: a `bash -c` shell holding a pattern finds itself, and the
+    bracketed pattern does not. Only pgrep (read-only) is run. The pgrep call is not the shell's last
+    command, as in a real wait loop: some shells (macOS bash) exec a lone last command in place of
+    the shell, which would leave no shell to find."""
     name = "rm-probe-" + uuid.uuid4().hex[:12]
-    plain = subprocess.run(["bash", "-c", f"pgrep -f {name} >/dev/null"], check=False)
-    bracketed = subprocess.run(["bash", "-c", f"pgrep -f '[{name[0]}]{name[1:]}' >/dev/null"], check=False)
+    plain = subprocess.run(["bash", "-c", f"pgrep -f {name} >/dev/null; rc=$?; exit $rc"], check=False)
+    bracketed = subprocess.run(["bash", "-c", f"pgrep -f '[{name[0]}]{name[1:]}' >/dev/null; rc=$?; exit $rc"], check=False)
     assert plain.returncode == 0  # found a process: its own shell
     assert bracketed.returncode == 1  # found nothing
