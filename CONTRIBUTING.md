@@ -20,7 +20,7 @@ missing is skipped with a note, and the summary at the end says so. CI has every
 here can still fail there.
 
 What you need: Python 3.9 or newer, and [uv](https://docs.astral.sh/uv/) (it fetches pytest, ruff
-and shellcheck on demand, and any Python version for `--python`). Node 18+ for the browser tests,
+and shellcheck on demand, and any Python version for `--python`). Node 22+ for the browser tests (the browser module uses Node's built-in WebSocket),
 and the `claude` CLI for plugin validation.
 
 To run one module's tests while you work:
