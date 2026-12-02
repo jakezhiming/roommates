@@ -186,3 +186,14 @@ def test_missing_flags(up):
         "--disable-renderer-backgrounding",
         "--disable-background-timer-throttling",
     ]
+
+
+def test_wsl_without_powershell_fails_with_a_hint(env, tmp_path):
+    """Under WSL without Windows interop (or in a container on a WSL2 kernel) there is no
+    powershell.exe: say what to set instead of crashing."""
+    env.config({"chrome": r"C:\Chrome\chrome.exe", "cdp_port": 1})
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    r = env.run("browser-up", env={"ROOMMATES_PLATFORM": "wsl", "PATH": str(empty)})
+    assert r.returncode == 1 and "Traceback" not in r.stderr
+    assert "powershell.exe: not found" in r.stderr and "wsl_use_linux_chrome = true" in r.stderr
