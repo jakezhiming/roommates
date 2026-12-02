@@ -263,6 +263,36 @@ def test_notify_none(monkeypatch):
     assert rc.notify("t", "b", {"general": {"notify": "none"}}) == "none"
 
 
+HOSTILE = "Jake\u2019s app \u2018x\u2019 'y' $(Write-Output pwned) `whoami` \"q\" \u201cz\u201d\nline 2"
+
+
+def test_wsl_toast_passes_text_as_data_not_code(monkeypatch):
+    """Title and body reach PowerShell only through the environment, never inside the script, so
+    curly quotes (PowerShell ends strings on them too), $(...), backticks and newlines can't break
+    or inject into it. WSLENV must list the variables or WSL won't pass them to Windows."""
+    calls = []
+    monkeypatch.setattr(rc.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)))
+    monkeypatch.setenv("WSLENV", "USERPROFILE/p")
+    assert rc.notify("title " + HOSTILE, HOSTILE, {"general": {"notify": "wsl-toast"}}) == "wsl-toast"
+    ((argv, kw),) = calls
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
+    script = argv[4]
+    for piece in ("\u2019", "pwned", "`whoami`", "line 2", "Jake"):
+        assert piece not in script
+    assert "$env:RM_TITLE" in script and "$env:RM_BODY" in script
+    env = kw["env"]
+    assert env["RM_TITLE"] == "title " + HOSTILE and env["RM_BODY"] == HOSTILE
+    assert env["WSLENV"].split(":") == ["USERPROFILE/p", "RM_TITLE/u", "RM_BODY/u"]
+
+
+def test_wsl_toast_command_does_not_repeat_wslenv_entries(monkeypatch):
+    monkeypatch.setenv("WSLENV", "RM_TITLE/u:RM_BODY/u")
+    _, env = rc.wsl_toast_command("t", "b")
+    assert env["WSLENV"] == "RM_TITLE/u:RM_BODY/u"
+    monkeypatch.delenv("WSLENV")
+    assert rc.wsl_toast_command("t", "b")[1]["WSLENV"] == "RM_TITLE/u:RM_BODY/u"
+
+
 def test_vendored_copies_match():
     r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "sync-common"), "--check"], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout

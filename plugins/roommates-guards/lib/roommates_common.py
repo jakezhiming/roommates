@@ -857,8 +857,25 @@ def atomic_write(path: str, text: str, mode: int | None = None) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def _ps_quote(s: str) -> str:
-    return "'" + s.replace("'", "''") + "'"
+# The toast script never contains the text it shows: title and body travel in environment
+# variables, so quotes (PowerShell also ends strings on curly quotes), `$(...)`, backticks and
+# newlines arrive as data. WSLENV lists them because WSL passes only listed variables to Windows.
+_TOAST_PS = (
+    "$M = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime];"
+    "$t = $M::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+    "$x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode($env:RM_TITLE)) > $null;"
+    "$x.Item(1).AppendChild($t.CreateTextNode($env:RM_BODY)) > $null;"
+    "$n = [Windows.UI.Notifications.ToastNotification]::new($t);"
+    "$M::CreateToastNotifier('roommates').Show($n)"
+)
+
+
+def wsl_toast_command(title: str, body: str) -> tuple[list[str], dict[str, str]]:
+    """The argv and environment that show a Windows toast from WSL. The text is only in the env."""
+    env = dict(os.environ, RM_TITLE=title, RM_BODY=body)
+    extra = [v for v in ("RM_TITLE/u", "RM_BODY/u") if v not in env.get("WSLENV", "").split(":")]
+    env["WSLENV"] = ":".join([w for w in env.get("WSLENV", "").split(":") if w] + extra)
+    return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", _TOAST_PS], env
 
 
 def notify(title: str, body: str, cfg: dict | None = None) -> str:
@@ -890,17 +907,8 @@ def notify(title: str, body: str, cfg: dict | None = None) -> str:
             script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
             subprocess.run(["osascript", "-e", script], timeout=10, check=False, capture_output=True)
         elif method == "wsl-toast":
-            ps = (
-                "$M = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime];"
-                "$t = $M::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
-                f"$x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode({_ps_quote(title)})) > $null;"
-                f"$x.Item(1).AppendChild($t.CreateTextNode({_ps_quote(body)})) > $null;"
-                "$n = [Windows.UI.Notifications.ToastNotification]::new($t);"
-                "$M::CreateToastNotifier('roommates').Show($n)"
-            )
-            subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=20, check=False, capture_output=True
-            )
+            argv, env = wsl_toast_command(title, body)
+            subprocess.run(argv, env=env, timeout=20, check=False, capture_output=True)
         else:
             return "none"
     except (OSError, subprocess.TimeoutExpired):
