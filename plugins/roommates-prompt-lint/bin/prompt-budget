@@ -22,7 +22,7 @@ cheap lint rules run on top. No model calls. Token counts are bytes / 4, an esti
 Lint rules (each a warning; turn one off with --skip or `[prompt_lint.rules] <rule> = false`):
   duplicate-line  the same line in two always-loaded files
   long-line       a line over long_line_chars in an always-loaded file
-  home-path       /home/<name> or /Users/<name> in a file the project shares (commit)
+  home-path       /home/<name>, /Users/<name> or C:\\Users\\<name> in a file the project shares (commit)
   skill-name      a skill whose `name:` differs from its folder name
   no-trigger      a listed skill whose description never says when to use it
   broken-import   an `@path` import whose file does not exist
