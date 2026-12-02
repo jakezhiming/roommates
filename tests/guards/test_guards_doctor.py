@@ -73,3 +73,13 @@ def test_bad_settings_warn(env):
 def test_help(env):
     r = doctor(env, "--help")
     assert r.returncode == 0 and "Exit codes" in r.stdout
+
+
+def test_missing_python3_only_fails_when_the_write_guard_is_on(env, tmp_path):
+    empty = tmp_path / "emptybin"
+    empty.mkdir()
+    r = doctor(env, PATH=str(empty))
+    assert r.returncode == 0 and "warn python3: not on PATH" in r.stdout
+    env.write_config("[hooks]\nwrite-guard = true\n[[guards.write.rules]]\nmatch = 'x'\n")
+    r = doctor(env, PATH=str(empty))
+    assert r.returncode == 1 and "fail python3: not on PATH, and the write guard is on" in r.stdout

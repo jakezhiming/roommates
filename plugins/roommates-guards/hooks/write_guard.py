@@ -4,11 +4,14 @@
 Off by default (`[hooks] write-guard = true` turns it on). The rules engine (write_rules.py)
 runs in a child process with a time budget; a crash, a syntax error, a bad rule or a run past
 the budget answers `ask` instead of letting the command through. Claude Code treats a crashed
-or timed-out hook as a non-blocking error and runs the command anyway, so hooks.json runs this
-file as `python3 write_guard.py || exit 2`: if even this wrapper breaks, the command is blocked.
+or timed-out hook as a non-blocking error and runs the command anyway, so hooks.json runs
+write_guard.sh, which decides "is the guard on?" in plain sh and only then runs this file; if
+this wrapper can't run or exits non-zero, the sh script exits 2 and the command is blocked. A
+machine without a working python3 is therefore only blocked once the guard is turned on.
 
 Keep this file tiny and stdlib-only: it must not import the shared library or the rules, so a
-bug in either still ends in `ask`. `ROOMMATES_DISABLE=write-guard` turns it off cleanly.
+bug in either still ends in `ask`. It repeats the sh script's on/off checks (belt and braces).
+`ROOMMATES_DISABLE=write-guard` turns it off cleanly.
 """
 
 from __future__ import annotations

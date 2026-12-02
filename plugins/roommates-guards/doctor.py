@@ -30,20 +30,22 @@ def checks() -> list:
     out = []
     v = sys.version_info
     out.append(("ok" if v >= (3, 9) else "fail", "python", f"{v.major}.{v.minor}.{v.micro}" + ("" if v >= (3, 9) else " (needs 3.9+)")))
-    py = shutil.which("python3")
-    out.append(
-        ("ok", "python3", py)
-        if py
-        else ("fail", "python3", "not on PATH; every guard hook runs `python3`, and the write guard blocks commands without it")
-    )
-
     path = rc.config_path()
     try:
         cfg = rc.load_config()
-        out.append(("ok", "config", path if os.path.exists(path) else f"{path} (missing: all defaults)"))
+        config = ("ok", "config", path if os.path.exists(path) else f"{path} (missing: all defaults)")
     except (rc.TomlError, OSError, UnicodeDecodeError) as e:
-        out.append(("fail", "config", f"{path}: {e}"))
+        config = ("fail", "config", f"{path}: {e}")
         cfg = {}
+
+    py = shutil.which("python3")
+    if py:
+        out.append(("ok", "python3", py))
+    elif rc.hook_enabled("write-guard", cfg):
+        out.append(("fail", "python3", "not on PATH, and the write guard is on, so it blocks every Bash command until python3 works"))
+    else:
+        out.append(("warn", "python3", "not on PATH; the guard hooks need it and are skipped without it (the write guard is off)"))
+    out.append(config)
 
     off = {x.strip() for x in os.environ.get("ROOMMATES_DISABLE", "").split(",") if x.strip()}
     for name in HOOKS:

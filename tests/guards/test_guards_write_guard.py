@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 
 import pytest
 import roommates_common as rc
@@ -246,7 +247,10 @@ def test_unreadable_config_asks(env):
     assert d == "ask" and "error" in reason
 
 
-# --- hooks.json wiring -----------------------------------------------------------------------
+# --- the sh entry point and hooks.json wiring --------------------------------------------------
+
+ENTRY = 'sh "${CLAUDE_PLUGIN_ROOT}/hooks/write_guard.sh" || exit 2'
+SHELLS = [s for s in ("sh", "dash", "bash") if shutil.which(s)]
 
 
 def hook_commands():
@@ -256,37 +260,145 @@ def hook_commands():
     for event, groups in cfg["hooks"].items():
         for g in groups:
             for h in g["hooks"]:
-                name = re.search(r"hooks/(\w+)\.py", h["command"]).group(1)
-                out[name] = (event, g.get("matcher"), h["command"], h["timeout"])
+                m = re.search(r"hooks/(\w+)\.(py|sh)", h["command"])
+                out[m.group(1)] = (event, g.get("matcher"), h["command"], h["timeout"], m.group(1) + "." + m.group(2))
     return out
 
 
 def test_hooks_json_wiring():
     hooks = hook_commands()
     assert set(hooks) == {"self_match_guard", "write_guard", "agent_model_nudge", "context_nudge"}
-    for name, (_event, _matcher, command, timeout) in hooks.items():
-        assert os.path.isfile(os.path.join(PLUGIN, "hooks", name + ".py"))
+    for name, (_event, _matcher, command, timeout, script) in hooks.items():
+        assert os.path.isfile(os.path.join(PLUGIN, "hooks", script))
         assert timeout == 10
         if name == "write_guard":
-            assert "|| {" in command and command.rstrip().endswith("exit 2; }")
+            assert command == ENTRY
         else:
-            assert command.endswith("|| true")
+            assert script == name + ".py" and command.endswith("|| true")
     assert hooks["write_guard"][1] == "Bash|Monitor" and hooks["self_match_guard"][1] == "Bash|Monitor"
     assert hooks["agent_model_nudge"][1] == "Agent|Task"
     assert hooks["context_nudge"][0] == "UserPromptSubmit"
 
 
-def wired(env, plugin_dir, payload):
-    """Run the write guard's hooks.json command line through sh, as Claude Code does."""
-    command = hook_commands()["write_guard"][2]
+def bin_dir(tmp_path, python3=None):
+    """A PATH holding only what write_guard.sh needs (no python3 unless given): the shells, tr,
+    grep, and optionally a `python3` that is a link to the real one or a failing stub."""
+    d = tmp_path / "bin"
+    d.mkdir(exist_ok=True)
+    for tool in [*SHELLS, "tr", "grep"]:
+        os.symlink(shutil.which(tool), str(d / tool))
+    if python3 == "real":
+        os.symlink(sys.executable, str(d / "python3"))
+    elif python3 == "stub":
+        stub = d / "python3"
+        stub.write_text("#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n")
+        stub.chmod(0o755)
+    return str(d)
+
+
+def wired(env, payload, path=None, plugin_dir=PLUGIN, shell="sh", via_hooks_json=True, **extra):
+    """Run the write guard the way Claude Code does: hooks.json's command line through sh (or the
+    entry script directly under `shell`), with an optional restricted PATH."""
+    if path is not None:
+        extra["PATH"] = path
+    if via_hooks_json:
+        argv = [shutil.which("sh"), "-c", ENTRY]
+    else:
+        argv = [shutil.which(shell), os.path.join(plugin_dir, "hooks", "write_guard.sh")]
     return subprocess.run(
-        ["sh", "-c", command],
+        argv,
         input=json.dumps(payload),
         capture_output=True,
         text=True,
-        env=env.subprocess_env(CLAUDE_PLUGIN_ROOT=plugin_dir),
+        env=env.subprocess_env(CLAUDE_PLUGIN_ROOT=plugin_dir, **extra),
         timeout=60,
     )
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    "config, disable",
+    [
+        (None, ""),  # no config file at all
+        (PUSH, ""),  # rules, but the guard isn't on
+        ("[hooks]\nwrite-guard = false\n" + PUSH, ""),
+        ("# write-guard = true\n" + PUSH, ""),
+        ("[hooks]\nwrite-guard = trueish\n", ""),
+        (ON + PUSH, "write-guard"),
+        (ON + PUSH, "x, write-guard"),
+        (ON + PUSH, " all "),
+    ],
+)
+def test_off_never_needs_python(env, tmp_path, shell, config, disable):
+    """Installed but not turned on: no python3 on PATH, and every command still runs."""
+    if config is not None:
+        env.write_config(config)
+    r = wired(env, bash("git push origin main"), path=bin_dir(tmp_path), shell=shell, via_hooks_json=False, ROOMMATES_DISABLE=disable)
+    assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize("python3", [None, "stub"])
+def test_on_without_a_working_python_blocks(env, tmp_path, shell, python3):
+    env.write_config(ON + PUSH)
+    r = wired(env, bash("ls"), path=bin_dir(tmp_path, python3), shell=shell, via_hooks_json=False)
+    assert r.returncode == 2 and "blocked to be safe" in r.stderr and r.stdout == ""
+
+
+def test_on_without_python_blocks_through_hooks_json(env, tmp_path):
+    env.write_config(ON + PUSH)
+    r = wired(env, bash("ls"), path=bin_dir(tmp_path))
+    assert r.returncode == 2 and "blocked to be safe" in r.stderr
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        '[hooks]\n"write-guard" = true\n',
+        "[hooks]\n  write-guard=true  # on\n",
+        "hooks.write-guard = true\n",
+        "[hooks]\n'write-guard' = true\n",
+    ],
+)
+def test_enabling_line_forms(env, tmp_path, line):
+    env.write_config(line)
+    r = wired(env, bash("ls"), path=bin_dir(tmp_path))
+    assert r.returncode == 2  # seen as on: went on to look for python3
+
+
+def test_config_lookup(env, tmp_path):
+    path = bin_dir(tmp_path)
+    home = env.vars["HOME"]
+    with open(os.path.join(home, "rm.toml"), "w") as fh:
+        fh.write(ON)
+    assert wired(env, bash("ls"), path=path, ROOMMATES_CONFIG="~/rm.toml").returncode == 2  # ~/ expanded
+    env.write_config(ON)  # $XDG_CONFIG_HOME/roommates/config.toml
+    assert wired(env, bash("ls"), path=path, ROOMMATES_CONFIG="").returncode == 2
+    os.makedirs(os.path.join(home, ".config", "roommates"))
+    with open(os.path.join(home, ".config", "roommates", "config.toml"), "w") as fh:
+        fh.write(ON)
+    # a relative XDG_CONFIG_HOME is ignored, as in config_path(): ~/.config is used
+    assert wired(env, bash("ls"), path=path, ROOMMATES_CONFIG="", XDG_CONFIG_HOME="rel").returncode == 2
+    os.unlink(os.path.join(home, ".config", "roommates", "config.toml"))
+    assert wired(env, bash("ls"), path=path, ROOMMATES_CONFIG="", XDG_CONFIG_HOME="rel").returncode == 0
+
+
+@pytest.mark.parametrize("shell", SHELLS)
+@pytest.mark.parametrize(
+    "cmd, want",
+    [("git push origin main", "ask"), ("psql -c 'drop table x'", "deny"), ("git log --oneline", None)],
+)
+def test_on_with_rules_decides_as_before(env, tmp_path, shell, cmd, want):
+    env.write_config(ON + PUSH + DROP)
+    r = wired(env, bash(cmd), path=bin_dir(tmp_path, "real"), shell=shell, via_hooks_json=False)
+    assert r.returncode == 0 and r.stderr == ""
+    assert (decision(r.stdout) or (None,))[0] == want
+
+
+def test_unreadable_config_goes_on_to_ask(env, tmp_path):
+    os.makedirs(str(env.config))  # a directory where the file should be
+    r = wired(env, bash("ls"), path=bin_dir(tmp_path, "real"))
+    assert r.returncode == 0 and decision(r.stdout)[0] == "ask"
 
 
 def test_wiring_blocks_when_the_wrapper_itself_breaks(env, tmp_path):
@@ -294,13 +406,21 @@ def test_wiring_blocks_when_the_wrapper_itself_breaks(env, tmp_path):
     dst = broken_copy(tmp_path)
     with open(os.path.join(dst, "hooks", "write_guard.py"), "w") as fh:
         fh.write("this is not python\n")
-    r = wired(env, dst, bash("ls"))
+    r = wired(env, bash("ls"), plugin_dir=dst)
     assert r.returncode == 2 and "blocked to be safe" in r.stderr
 
 
 def test_wiring_passes_through_normally(env):
-    r = wired(env, PLUGIN, bash("ls"))
+    r = wired(env, bash("ls"))
     assert r.returncode == 0 and r.stdout == ""
     env.write_config(ON + PUSH)
-    r = wired(env, PLUGIN, bash("git push origin main"))
+    r = wired(env, bash("git push origin main"))
     assert r.returncode == 0 and decision(r.stdout)[0] == "ask"
+
+
+def test_entry_script_is_shellcheck_clean():
+    exe = shutil.which("shellcheck")
+    if not exe:
+        pytest.skip("shellcheck not installed (CI runs it)")
+    r = subprocess.run([exe, "-s", "sh", os.path.join(PLUGIN, "hooks", "write_guard.sh")], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout
