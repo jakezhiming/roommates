@@ -486,16 +486,27 @@ def hook_enabled(name: str, cfg: dict | None = None) -> bool:
 # ---------------------------------------------------------------------------------------------
 
 
-def is_wsl() -> bool:
-    if sys.platform != "linux":
+def _in_container(root: str = "/") -> bool:
+    if os.path.exists(os.path.join(root, ".dockerenv")) or os.path.exists(os.path.join(root, "run/.containerenv")):
+        return True
+    try:
+        with open(os.path.join(root, "proc/1/cgroup"), encoding="utf-8") as fh:
+            return any(w in fh.read() for w in ("docker", "containerd", "podman", "kubepods"))
+    except OSError:
+        return False
+
+
+def is_wsl(root: str = "/") -> bool:
+    """True inside a WSL distro, where Windows programs (powershell.exe, clip.exe) can run.
+    A Linux container on a WSL2 kernel also has "microsoft" in /proc/version, but it can't run
+    Windows programs, so a container never counts, and the kernel string alone isn't enough:
+    WSL's interop entry (or $WSL_DISTRO_NAME) must be there too. `root` is for tests."""
+    if sys.platform != "linux" or _in_container(root):
         return False
     if os.environ.get("WSL_DISTRO_NAME"):
         return True
-    try:
-        with open("/proc/version", encoding="utf-8") as fh:
-            return "microsoft" in fh.read().lower()
-    except OSError:
-        return False
+    binfmt = os.path.join(root, "proc/sys/fs/binfmt_misc")
+    return any(os.path.exists(os.path.join(binfmt, n)) for n in ("WSLInterop", "WSLInterop-late"))
 
 
 def platform_name() -> str:

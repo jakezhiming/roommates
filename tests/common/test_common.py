@@ -309,3 +309,21 @@ def test_lazy_modules_import_on_use():
     )
     r = subprocess.run([sys.executable, "-c", code % os.path.join(ROOT, "common")], capture_output=True, text=True)
     assert r.stdout.split() == ["False", "True"], r.stderr
+
+
+def test_is_wsl_needs_interop_and_never_counts_containers(tmp_path, monkeypatch):
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    monkeypatch.setattr(sys, "platform", "linux")
+    (tmp_path / "proc" / "sys" / "fs" / "binfmt_misc").mkdir(parents=True)
+    (tmp_path / "proc" / "version").write_text("Linux version 6.6.0-microsoft-standard-WSL2\n")
+    assert not rc.is_wsl(str(tmp_path))  # a WSL kernel alone: e.g. a container on WSL2
+    (tmp_path / "proc" / "sys" / "fs" / "binfmt_misc" / "WSLInterop").write_text("enabled\n")
+    assert rc.is_wsl(str(tmp_path))
+    (tmp_path / ".dockerenv").write_text("")
+    assert not rc.is_wsl(str(tmp_path))
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    assert not rc.is_wsl(str(tmp_path))  # a container never counts
+    (tmp_path / ".dockerenv").unlink()
+    assert rc.is_wsl(str(tmp_path))
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert not rc.is_wsl(str(tmp_path))
