@@ -1,0 +1,87 @@
+name: Bug report
+description: Something in roommates did the wrong thing, or broke a session.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. If this is a security problem (a guard that can be made to fail the
+        wrong way, shell injection, a lease race), please report it privately instead; see SECURITY.md.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you ran or what the session was doing, and what you saw. Paste the exact error.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The smallest set of steps that shows it. Use a throwaway project if you can.
+      placeholder: |
+        1. Enable roommates-guards
+        2. In a session, run ...
+        3. See ...
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - macOS
+        - WSL2
+        - Other (say which below)
+    validations:
+      required: true
+  - type: input
+    id: claude-version
+    attributes:
+      label: Claude Code version
+      description: Output of `claude --version`.
+      placeholder: "2.1.0 (Claude Code)"
+    validations:
+      required: true
+  - type: dropdown
+    id: plugin
+    attributes:
+      label: Plugin
+      options:
+        - roommates
+        - roommates-browser
+        - roommates-guards
+        - roommates-memory
+        - roommates-dev
+        - roommates-sessions
+        - roommates-prompt-lint
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: plugin-version
+    attributes:
+      label: Plugin version
+      description: Shown by `/plugin` in Claude Code, or `roommates doctor`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: roommates doctor output
+      description: Run `roommates doctor` and paste the output. Check it for anything private first.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Relevant config (with secrets removed), lines from `~/.cache/roommates/hooks.log`, other plugins you run.
+      render: text

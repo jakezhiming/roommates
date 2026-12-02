@@ -7,3 +7,11 @@ node_modules/
 .DS_Store
 .env
 .env.*
+.pytest_cache/
+.ruff_cache/
+# Playwright and node test output
+test-results/
+playwright-report/
+# benchmark runs write here; commit only the scripts and the summaries the docs quote
+bench/**/out/
+bench/**/runs/
