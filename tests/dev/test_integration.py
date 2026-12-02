@@ -147,7 +147,7 @@ def test_pg_mcp_serves_restricted_http(real_pg, h, tmp_path):
         status, body = mcp_post(port, {"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, host="evil.example.com")
         assert status == 421  # DNS-rebinding guard
 
-        args = subprocess.run(["ps", "-o", "args=", "-p", str(srv.pid)], capture_output=True, text=True).stdout
+        args = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(srv.pid)], capture_output=True, text=True).stdout
         assert "pg_mcp_launcher.py" in args and dsn not in args
     finally:
         srv.terminate()
