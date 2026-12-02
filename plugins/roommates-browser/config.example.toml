@@ -1,0 +1,24 @@
+# roommates-browser: one shared Chrome and one shared Playwright MCP for every session.
+# Every key is optional; the values shown are the defaults.
+
+[browser]
+# cdp_port = 9222               # Chrome's remote-debugging port (browser-up opens it)
+# cdp_host = "localhost"        # where browser-lock and the MCP reach Chrome
+# mcp_port = 18510              # the shared MCP server's port. If you change it, also export
+#                               # ROOMMATES_BROWSER_MCP_PORT with the same value for Claude Code,
+#                               # since the plugin's .mcp.json reads that variable.
+# chrome = ""                   # Chrome or Chromium to start; "" finds one. Under WSL2 this is a
+#                               # Windows path (C:\...) unless wsl_use_linux_chrome = true.
+# profile_dir = ""              # "" = a dedicated profile under ~/.local/share/roommates/chrome-profile
+#                               # (Windows Chrome under WSL2: %LOCALAPPDATA%\roommates\chrome-profile)
+# wsl_use_linux_chrome = false  # WSL2: start a Linux Chrome under WSLg instead of Windows Chrome
+# chrome_args = []              # extra Chrome flags, e.g. ["--window-size=1400,1000"]
+# node = ""                     # Node 22+ to use; "" = node on PATH, then the newest nvm install
+# mcp_dir = ""                  # where @playwright/mcp is installed; "" = ~/.local/share/roommates/playwright-mcp
+# mcp_args = []                 # extra @playwright/mcp flags, e.g. ["--console-level", "error"]
+# action_cursor = true          # draw the orange cursor where the agent clicks
+# action_timeout_ms = 8000      # default action timeout for code run through browser_run_code_unsafe
+# navigation_timeout_ms = 30000 # default navigation timeout for the same
+
+[hooks]
+# browser-session-end = true    # free the session's window when it ends
