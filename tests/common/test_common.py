@@ -83,6 +83,73 @@ def test_get_and_project_config(tmp_path):
     assert rc.get(cfg, "test_pg.missing", 7) == 7
 
 
+def test_project_root_stops_at_the_git_root(tmp_path):
+    repo = tmp_path / "repo"
+    sub = repo / "a" / "b"
+    sub.mkdir(parents=True)
+    (repo / ".git").mkdir()
+    assert rc.project_root(str(sub)) is None
+    (tmp_path / ".roommates.toml").write_text("")  # above the repo: never applies to it
+    assert rc.project_root(str(sub)) is None
+    (repo / ".roommates.toml").write_text("")
+    assert rc.project_root(str(sub)) == str(repo)
+    (sub / ".roommates.toml").write_text("")
+    assert rc.project_root(str(sub)) == str(sub)
+    outside = tmp_path / "loose" / "dir"
+    outside.mkdir(parents=True)
+    assert rc.project_root(str(outside)) == str(tmp_path)  # no checkout: any parent counts
+
+
+def test_project_root_defaults_to_cwd(tmp_path, monkeypatch):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".roommates.toml").write_text("")
+    monkeypatch.chdir(tmp_path)
+    assert rc.project_root() == str(tmp_path)
+
+
+def test_git_root(tmp_path):
+    wt = tmp_path / "wt"
+    (wt / "x").mkdir(parents=True)
+    (wt / ".git").write_text("gitdir: elsewhere\n")  # a linked worktree has a .git file
+    assert rc.git_root(str(wt / "x")) == str(wt)
+    assert rc.git_root(str(tmp_path)) is None
+
+
+def test_contract_home(monkeypatch, tmp_path):
+    home = str(tmp_path / "home")
+    monkeypatch.setenv("HOME", home)
+    assert rc.contract_home(home) == "~"
+    assert rc.contract_home(home + "/code/app") == "~/code/app"
+    assert rc.contract_home(home + "-other/x") == home + "-other/x"
+    assert rc.contract_home("/etc/hosts") == "/etc/hosts"
+    assert rc.contract_home("") == ""
+    monkeypatch.setenv("HOME", "/")
+    assert rc.contract_home("/etc/hosts") == "/etc/hosts"
+
+
+def test_claude_dirs_honour_claude_config_dir(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    assert rc.claude_plugins_dir() == os.path.join(str(tmp_path), ".claude", "plugins")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "alt"))
+    assert rc.claude_plugins_dir() == os.path.join(str(tmp_path), "alt", "plugins")
+
+
+def test_xdg_dir_ignores_relative_values(monkeypatch, tmp_path):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CACHE_HOME", "relative/path")
+    assert rc.xdg_dir("XDG_CACHE_HOME", "~/.cache") == os.path.join(str(tmp_path), ".cache")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "c"))
+    assert rc.xdg_dir("XDG_CACHE_HOME", "~/.cache") == str(tmp_path / "c")
+    assert rc._xdg is rc.xdg_dir  # the old private name still works
+
+
+def test_parse_toml_subset_is_the_mini_parser():
+    assert rc.parse_toml_subset(SAMPLE) == rc._MiniToml(SAMPLE).parse()
+    with pytest.raises(rc.TomlError):
+        rc.parse_toml_subset('a = """multi"""')
+
+
 def test_hook_enabled_switches(monkeypatch):
     monkeypatch.delenv("ROOMMATES_DISABLE", raising=False)
     assert rc.hook_enabled("self-match-guard", {})

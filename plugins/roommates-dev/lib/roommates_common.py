@@ -60,13 +60,28 @@ def expand(path: str) -> str:
     return os.path.abspath(os.path.expandvars(os.path.expanduser(path)))
 
 
-def _xdg(var: str, fallback: str) -> str:
+def xdg_dir(var: str, fallback: str) -> str:
+    """An XDG base directory: `$var` when it is an absolute path (the spec ignores relative
+    ones), else `fallback` with `~` expanded. xdg_dir("XDG_CONFIG_HOME", "~/.config")"""
     v = os.environ.get(var, "")
     return v if os.path.isabs(v) else os.path.expanduser(fallback)
 
 
+_xdg = xdg_dir  # the old private name
+
+
+def contract_home(path: str) -> str:
+    """`path` with a leading $HOME shown as `~`, for output and docs (`/home/me/x` -> `~/x`)."""
+    home = os.path.expanduser("~").rstrip(os.sep)
+    if not home or not path:
+        return path
+    if path == home or path.startswith(home + os.sep):
+        return "~" + path[len(home) :]
+    return path
+
+
 def config_dir() -> str:
-    return os.path.join(_xdg("XDG_CONFIG_HOME", "~/.config"), "roommates")
+    return os.path.join(xdg_dir("XDG_CONFIG_HOME", "~/.config"), "roommates")
 
 
 def config_path() -> str:
@@ -80,21 +95,21 @@ def secrets_path() -> str:
 
 def state_dir(*parts: str) -> str:
     """Leases and other state that must survive a reboot-free day: ~/.local/state/roommates/..."""
-    d = os.path.join(_xdg("XDG_STATE_HOME", "~/.local/state"), "roommates", *parts)
+    d = os.path.join(xdg_dir("XDG_STATE_HOME", "~/.local/state"), "roommates", *parts)
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def cache_dir(*parts: str) -> str:
     """Logs and throwaway files: ~/.cache/roommates/..."""
-    d = os.path.join(_xdg("XDG_CACHE_HOME", "~/.cache"), "roommates", *parts)
+    d = os.path.join(xdg_dir("XDG_CACHE_HOME", "~/.cache"), "roommates", *parts)
     os.makedirs(d, exist_ok=True)
     return d
 
 
 def data_dir(*parts: str) -> str:
     """Installed helpers and the browser profile: ~/.local/share/roommates/..."""
-    d = os.path.join(_xdg("XDG_DATA_HOME", "~/.local/share"), "roommates", *parts)
+    d = os.path.join(xdg_dir("XDG_DATA_HOME", "~/.local/share"), "roommates", *parts)
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -329,12 +344,18 @@ class _MiniToml:
             self.end_of_line()
 
 
+def parse_toml_subset(text: str) -> dict:
+    """Parse TOML text with the subset parser, whatever the Python version. Use it to check that
+    a file will also load on 3.9-3.10, where `parse_toml` has no `tomllib` to fall back on."""
+    return _MiniToml(text).parse()
+
+
 def parse_toml(text: str) -> dict:
     """Parse TOML text: `tomllib` on 3.11+, the subset parser otherwise."""
     try:
         import tomllib  # type: ignore[import-not-found]
     except ImportError:
-        return _MiniToml(text).parse()
+        return parse_toml_subset(text)
     try:
         return tomllib.loads(text)
     except tomllib.TOMLDecodeError as e:
@@ -365,20 +386,40 @@ def load_config(path: str | None = None) -> dict:
     return cfg
 
 
-def load_project_config(start: str | None = None) -> dict:
-    """`.roommates.toml` from the nearest enclosing git checkout (or `start` and its parents)."""
+def project_root(start: str | None = None) -> str | None:
+    """The directory holding the nearest `.roommates.toml` at or above `start` (default: the
+    current directory), or None. The search stops at the enclosing git checkout's root, so a
+    file in a folder above the repo never applies to it."""
     d = os.path.abspath(start or os.getcwd())
     while True:
-        f = os.path.join(d, ".roommates.toml")
-        if os.path.isfile(f):
-            with open(f, encoding="utf-8") as fh:
-                return parse_toml(fh.read())
+        if os.path.isfile(os.path.join(d, ".roommates.toml")):
+            return d
+        parent = os.path.dirname(d)
+        if os.path.exists(os.path.join(d, ".git")) or parent == d:
+            return None
+        d = parent
+
+
+def git_root(start: str | None = None) -> str | None:
+    """The nearest directory at or above `start` holding a `.git` folder or file (a checkout, or
+    a linked worktree's own root), or None. Read from the file system, without running git."""
+    d = os.path.abspath(start or os.getcwd())
+    while True:
         if os.path.exists(os.path.join(d, ".git")):
-            return {}
+            return d
         parent = os.path.dirname(d)
         if parent == d:
-            return {}
+            return None
         d = parent
+
+
+def load_project_config(start: str | None = None) -> dict:
+    """`.roommates.toml` from `project_root(start)`, or {} when there is none."""
+    root = project_root(start)
+    if root is None:
+        return {}
+    with open(os.path.join(root, ".roommates.toml"), encoding="utf-8") as fh:
+        return parse_toml(fh.read())
 
 
 def get(cfg: dict, dotted: str, default: Any = None) -> Any:
@@ -586,6 +627,12 @@ def claude_config_dir() -> str:
     """Claude Code's own config folder: $CLAUDE_CONFIG_DIR, else ~/.claude."""
     v = os.environ.get("CLAUDE_CONFIG_DIR", "")
     return expand(v) if v else os.path.expanduser("~/.claude")
+
+
+def claude_plugins_dir() -> str:
+    """Where Claude Code keeps installed plugins and `installed_plugins.json`:
+    `<claude_config_dir()>/plugins`."""
+    return os.path.join(claude_config_dir(), "plugins")
 
 
 def claude_session_entry(pid: int) -> dict | None:
