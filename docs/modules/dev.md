@@ -246,7 +246,7 @@ entry. Nothing else runs.
 
 ## What is tested, and what isn't
 
-- `tests/dev/` covers every command of the three CLIs on Linux (WSL2) with Python 3.9 and 3.14:
+- `tests/dev/` covers every command of the three CLIs on Linux (WSL2) with Python 3.9 and 3.12:
   `dev-server` with real child processes on free ports (port refusal naming the owner, `stop
   --cwd`, environment stripping, cleanup when the server or its runner dies, never stopping an
   untracked process); `test-pg` against a fake engine; `pg-mcp` config and secret handling with
@@ -255,6 +255,8 @@ entry. Nothing else runs.
   mount, the memory cap, the 127.0.0.1 binding, the migration and reuse), installs postgres-mcp
   into a temporary uv tool dir, serves it with `pg-mcp serve` in restricted mode, and over HTTP
   runs a `SELECT`, has an `INSERT` and an `EXPLAIN ANALYZE DELETE` refused, runs an
-  `EXPLAIN ANALYZE SELECT`, and gets `421` for a foreign `Host` header.
+  `EXPLAIN ANALYZE SELECT`, and gets `421` for a foreign `Host` header. In CI the container half
+  runs on Linux; the `pg-mcp` half needs `uv`, which CI doesn't install, so it skips there.
+  macOS CI has no Docker, so both skip.
 - Not run anywhere yet: Podman (the commands are Docker-compatible, but untested), macOS (port
   owners there come from `lsof`, which no test has exercised), and the generated services.

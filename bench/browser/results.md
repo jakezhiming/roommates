@@ -1,6 +1,6 @@
 # Browser benchmarks
 
-Run on 2 December 2026 on a 24-core Linux laptop under WSL2 with 19 GB of RAM, Node 24.22,
+Run on 2 December 2026 on a 24-core Linux laptop under WSL2 with 19.5 GB of RAM, Node 24.22,
 headless Chrome for Testing 147 (Playwright's build) and `@playwright/mcp` 0.0.86. Both scripts
 start their own Chromium with a temp profile on a free port, and serve a local fixture page
 (`tests/browser/fixtures/page.html`). They need the test dependencies:
