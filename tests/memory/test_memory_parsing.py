@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-import heavy_cmd_guard as g
+import heavy_guard as g
 import pytest
 
 
