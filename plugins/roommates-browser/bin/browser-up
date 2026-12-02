@@ -28,7 +28,9 @@ Exit codes: 0 up (already, or started); 1 down or failed to start; 2 bad usage.
 from __future__ import annotations
 
 import argparse
+import base64
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -50,7 +52,7 @@ WIN_PATHS = [
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 ]
-WIN_PROFILE = r"$env:LOCALAPPDATA\roommates\chrome-profile"
+WIN_PROFILE = r"%LOCALAPPDATA%\roommates\chrome-profile"
 
 
 def windows_side(s: dict, plat: str) -> bool:
@@ -98,17 +100,36 @@ def chrome_args(s: dict, plat: str, headless: bool) -> list:
     return args + list(s["chrome_args"])
 
 
-def ps_quote(arg: str) -> str:
-    # Double quotes so $env:LOCALAPPDATA expands; backtick-escape what PowerShell would read.
-    return '"' + arg.replace("`", "``").replace('"', '`"') + '"'
+def win_env_vars(arg: str) -> str:
+    """$env:NAME (the form older configs used) -> %NAME%, which the start script expands."""
+    return re.sub(r"\$env:(\w+)", r"%\1%", arg, flags=re.IGNORECASE)
+
+
+def win_quote(arg: str) -> str:
+    """One argument, double-quoted for a Windows command line (the MSVC rules Chrome parses by):
+    backslashes are literal except before a quote, so double those, and escape the quote."""
+    arg = re.sub(r'(\\*)"', r'\1\1\\"', arg)
+    return '"' + re.sub(r"(\\+)$", r"\1\1", arg) + '"'
+
+
+def b64(text: str) -> str:
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def ps_start_script(chrome: str, args: list) -> str:
+    """The PowerShell that starts Windows Chrome. No config value is ever PowerShell code: the
+    program and its command line travel base64-encoded, so any quote (PowerShell also ends strings
+    on curly quotes), `$(...)` or backtick stays data. %VAR% expands on the Windows side."""
+    line = " ".join(win_quote(win_env_vars(a)) for a in args)
+    decode = "[Environment]::ExpandEnvironmentVariables([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')))"
+    return f"Start-Process -FilePath ({decode.format(b64(win_env_vars(chrome)))}) -ArgumentList ({decode.format(b64(line))})"
 
 
 def start_command(s: dict, plat: str, chrome: str, headless: bool) -> list:
     """The argv that starts Chrome (powershell.exe Start-Process for Windows Chrome under WSL)."""
     args = chrome_args(s, plat, headless)
     if windows_side(s, plat):
-        script = "Start-Process -FilePath " + ps_quote(chrome) + " -ArgumentList @(" + ",".join(ps_quote(a) for a in args) + ")"
-        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_start_script(chrome, args)]
     return [chrome, *args]
 
 
