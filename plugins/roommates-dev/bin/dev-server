@@ -1,0 +1,738 @@
+#!/usr/bin/env python3
+"""dev-server: local dev servers that agents start and stop themselves, tracked so any session
+can see who runs what on which port.
+
+  dev-server run NAME [--port N] [--cwd DIR] [--env K=V]... [--env-file F]... [-- CMD...]
+  dev-server ls [--json]
+  dev-server stop [NAME...] | --cwd DIR | --all        [--dry-run]
+  dev-server wait PORT [--timeout S] [--tcp]
+  dev-server logs NAME [-n N]
+
+`run` stays in the foreground until the server exits, so start it in the background (in Claude
+Code: the Bash tool's run_in_background). The server runs in its own process group, with the
+agent's environment markers removed, and its output goes to a log file that `run` also echoes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import glob
+import json
+import os
+import re
+import shlex
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+DEFAULT_WATCH_PORTS = [3000, 5173, 8000, 8080]
+# Variables that tell a tool it runs under an agent. Some dev servers change behaviour when they
+# see one (one popular framework writes an agent-rules block into the repo's AGENTS.md), so the
+# server should not inherit them. Glob patterns; `[dev] strip_env` replaces the list.
+DEFAULT_STRIP_ENV = ["CLAUDECODE", "CLAUDE_CODE_*", "CLAUDE_PID", "AI_AGENT"]
+EXIT_TAKEN = 3
+
+EPILOG = """\
+examples:
+  dev-server run web --port 3000 --cwd ~/code/my-project -- npm run dev
+  dev-server run api --port 8001 --env LOG_LEVEL=debug -- uv run uvicorn app:app --port 8001
+  dev-server run web                 # cmd, port and cwd from [dev_server.web] in .roommates.toml
+  dev-server wait 3000 && curl -s localhost:3000/health
+  dev-server ls
+  dev-server stop web                # this session's 'web'
+  dev-server stop --cwd ~/code/my-project/.claude/worktrees/fix-login   # before removing it
+  dev-server logs web -n 100
+
+exit codes:
+  0  ok
+  1  error (wait timed out, no such server, command failed to start)
+  2  usage error
+  3  the port is taken, or this session already runs a server with that name
+  run exits with the server's own exit code once it stops.
+"""
+
+
+# ---------------------------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------------------------
+
+
+def load_cfg() -> dict:
+    try:
+        return rc.load_config()
+    except rc.TomlError as e:
+        rc.die(f"bad config {rc.config_path()}: {e}")
+    return {}
+
+
+def project_file(start: str) -> str | None:
+    """The `.roommates.toml` that rc.load_project_config would read from `start`, or None."""
+    d = os.path.abspath(start)
+    while True:
+        f = os.path.join(d, ".roommates.toml")
+        if os.path.isfile(f):
+            return f
+        parent = os.path.dirname(d)
+        if os.path.exists(os.path.join(d, ".git")) or parent == d:
+            return None
+        d = parent
+
+
+def project_defaults(name: str, start: str) -> tuple:
+    """([dev_server.<name>] table, the directory holding .roommates.toml) or ({}, None)."""
+    f = project_file(start)
+    if not f:
+        return {}, None
+    try:
+        with open(f, encoding="utf-8") as fh:
+            proj = rc.parse_toml(fh.read())
+    except (OSError, rc.TomlError) as e:
+        rc.die(f"bad project config {f}: {e}")
+    table = rc.get(proj, f"dev_server.{name}", {})
+    if not isinstance(table, dict):
+        rc.die(f"{f}: dev_server.{name} must be a table")
+    return table, os.path.dirname(f)
+
+
+def watch_ports(cfg: dict) -> list:
+    v = rc.get(cfg, "dev.watch_ports", DEFAULT_WATCH_PORTS)
+    return [int(p) for p in v] if isinstance(v, list) else DEFAULT_WATCH_PORTS
+
+
+def strip_patterns(cfg: dict) -> list:
+    v = rc.get(cfg, "dev.strip_env", DEFAULT_STRIP_ENV)
+    return [str(p) for p in v] if isinstance(v, list) else DEFAULT_STRIP_ENV
+
+
+def grace_seconds(cfg: dict) -> float:
+    return float(rc.get(cfg, "dev.stop_grace_seconds", 10))
+
+
+# ---------------------------------------------------------------------------------------------
+# Ports: who listens where (best effort per platform)
+# ---------------------------------------------------------------------------------------------
+
+
+def port_open(port: int, timeout: float = 0.3) -> bool:
+    """Does anything accept a TCP connection on localhost:port (IPv4 or IPv6)?"""
+    for host in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _proc_listen_inodes(port: int) -> set:
+    inodes = set()
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="ascii") as fh:
+                rows = fh.read().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            f = row.split()
+            if len(f) > 9 and f[3] == "0A" and int(f[1].rsplit(":", 1)[1], 16) == port:
+                inodes.add(f[9])
+    return inodes
+
+
+def _proc_cmd(pid: int) -> str:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return " ".join(a.decode("utf-8", "replace") for a in fh.read().split(b"\0") if a)
+    except OSError:
+        return ""
+
+
+def _proc_cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
+def _listeners_proc(port: int) -> list | None:
+    """Linux: listening sockets from /proc/net/tcp*, matched to pids through /proc/*/fd. None
+    when /proc has no socket tables (macOS). A socket owned by another user's process (or a
+    Windows process under WSL) shows up with pid None."""
+    if not os.path.exists("/proc/net/tcp"):
+        return None
+    inodes = _proc_listen_inodes(port)
+    if not inodes:
+        return []
+    wanted = {f"socket:[{i}]" for i in inodes}
+    found: dict = {}
+    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        pid = int(fd_dir.split("/")[2])
+        for fd in fds:
+            try:
+                if os.readlink(os.path.join(fd_dir, fd)) in wanted:
+                    found[pid] = True
+                    break
+            except OSError:
+                continue
+    if not found:
+        return [{"pid": None, "cmd": "", "cwd": ""}]
+    return [{"pid": p, "cmd": _proc_cmd(p), "cwd": _proc_cwd(p)} for p in sorted(found)]
+
+
+def _listeners_lsof(port: int) -> list | None:
+    if not rc.which("lsof"):
+        return None
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fp"], capture_output=True, text=True, timeout=5, check=False
+        ).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    pids = sorted({int(line[1:]) for line in out.splitlines() if line.startswith("p") and line[1:].isdigit()})
+    res = []
+    for pid in pids:
+        cmd = cwd = ""
+        try:
+            cmd = subprocess.run(
+                ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
+            ).stdout.strip()
+            cw = subprocess.run(
+                ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5, check=False
+            ).stdout
+            cwd = next((line[1:] for line in cw.splitlines() if line.startswith("n")), "")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        res.append({"pid": pid, "cmd": cmd, "cwd": cwd})
+    return res
+
+
+def listeners(port: int) -> list:
+    """Processes listening on TCP `port`: [{"pid", "cmd", "cwd"}]. pid is None when the socket
+    is visible but its owner isn't (another user, a container proxy, the Windows side of WSL)."""
+    found = _listeners_proc(port)
+    if found is None:
+        found = _listeners_lsof(port)
+    if found:
+        return found
+    if port_open(port):
+        return [{"pid": None, "cmd": "", "cwd": ""}]
+    return []
+
+
+# ---------------------------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------------------------
+
+
+def registry() -> rc.Leases:
+    return rc.Leases("dev-servers")
+
+
+def group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def entry_alive(d: dict) -> bool:
+    """A server is alive while its group leader (pid + start token) runs, or, when the leader
+    has exited, while other members of its process group still do."""
+    pid = int(d.get("pid") or 0)
+    if pid <= 0:
+        return False
+    if rc.pid_alive(pid, d.get("pid_start")):
+        return True
+    if rc.proc_start(pid) is not None:
+        return False  # the pid was reused, so the old group is gone (Linux never reuses a live pgid)
+    return group_alive(int(d.get("pgid") or pid))
+
+
+def live_entries(reg: rc.Leases) -> list:
+    """Live servers, oldest first. Dead entries are removed on the way."""
+    out = []
+    with reg.locked():
+        for d in reg.all():
+            if entry_alive(d):
+                out.append(d)
+            else:
+                reg.remove(d["key"])
+    return sorted(out, key=lambda d: d.get("created", 0))
+
+
+def home_short(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home) :] if path == home or path.startswith(home + os.sep) else path
+
+
+def owner_text(port: int, entries: list) -> str:
+    """Who holds `port`, in words, or '' when nothing does."""
+    for d in entries:
+        if d.get("port") == port:
+            mine = " (this session)" if d.get("session") == rc.session_id() else ""
+            return (
+                f"dev-server '{d.get('name')}' from session {rc.session_key(d.get('session', ''))}{mine}, "
+                f"cwd {home_short(d.get('cwd', '?'))}; stop it with `dev-server stop {d.get('name')}` from that session"
+            )
+    procs = listeners(port)
+    if not procs:
+        return ""
+    parts = []
+    for p in procs:
+        if p["pid"] is None:
+            parts.append("a process this user can't inspect (another user, a container or the host side of a VM)")
+        else:
+            cmd = p["cmd"][:100] or "?"
+            parts.append(f"pid {p['pid']} ({cmd}), cwd {home_short(p['cwd']) or '?'}")
+    return "; ".join(parts) + ": not started by dev-server (likely started by hand)"
+
+
+# ---------------------------------------------------------------------------------------------
+# Environment for the child
+# ---------------------------------------------------------------------------------------------
+
+
+def parse_env_pairs(pairs: list) -> dict:
+    out = {}
+    for kv in pairs:
+        k, sep, v = kv.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
+            rc.die(f"--env needs KEY=VALUE, got {kv!r}", 2)
+        out[k] = v
+    return out
+
+
+def child_env(base: dict, strip: list, env_files: list, overrides: dict, port: int | None) -> tuple:
+    """(environment for the server, names removed). Order: the current environment minus agent
+    markers, then each env file, then --env, then PORT from --port unless --env set it."""
+    env = {}
+    removed = []
+    for k, v in base.items():
+        if any(fnmatch.fnmatchcase(k, pat) for pat in strip):
+            removed.append(k)
+        else:
+            env[k] = v
+    for f in env_files:
+        if not os.path.isfile(f):
+            sys.stderr.write(f"dev-server: env file {f} not found, skipped\n")
+            continue
+        env.update(rc.load_secrets(f))
+    env.update(overrides)
+    if port is not None and "PORT" not in overrides:
+        env["PORT"] = str(port)
+    return env, sorted(removed)
+
+
+# ---------------------------------------------------------------------------------------------
+# Stopping
+# ---------------------------------------------------------------------------------------------
+
+
+def stop_entry(d: dict, grace: float, child: subprocess.Popen | None = None) -> str:
+    """SIGTERM the server's process group, SIGKILL it after `grace` seconds. Never signals a
+    group whose leader pid now belongs to a different process. `child`: the runner's own
+    Popen, reaped while waiting (an unreaped zombie still counts as a group member)."""
+    pgid = int(d.get("pgid") or d.get("pid") or 0)
+    if pgid <= 1 or not entry_alive(d):
+        return "already gone"
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return "already gone"
+    deadline = time.time() + grace
+    while time.time() < deadline:
+        if child is not None:
+            child.poll()
+        if not group_alive(pgid):
+            return "stopped"
+        time.sleep(0.1)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except ProcessLookupError:
+        return "stopped"
+    return f"killed after {grace:g}s"
+
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------------------------
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = load_cfg()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", args.name):
+        rc.die(f"bad name {args.name!r}: use letters, digits, '.', '_' and '-'", 2)
+    start_dir = rc.expand(args.cwd) if args.cwd else os.getcwd()
+    proj, proj_root = project_defaults(args.name, start_dir)
+
+    cmd = list(args.cmd)
+    if not cmd:
+        pc = proj.get("cmd")
+        if isinstance(pc, str):
+            cmd = ["/bin/sh", "-c", pc]
+        elif isinstance(pc, list) and pc:
+            cmd = [str(x) for x in pc]
+        else:
+            rc.die(f"no command: pass `-- CMD...` or set [dev_server.{args.name}] cmd in .roommates.toml", 2)
+    port = args.port if args.port is not None else proj.get("port")
+    port = int(port) if port is not None else None
+    if args.cwd:
+        cwd = rc.expand(args.cwd)
+    elif proj.get("cwd") and proj_root:
+        cwd = os.path.normpath(os.path.join(proj_root, os.path.expanduser(str(proj["cwd"]))))
+    else:
+        cwd = os.getcwd()
+    cwd = os.path.realpath(cwd)
+    if not os.path.isdir(cwd):
+        rc.die(f"--cwd {cwd} is not a directory")
+    overrides = {str(k): str(v) for k, v in (proj.get("env") or {}).items()}
+    overrides.update(parse_env_pairs(args.env))
+    env_files = [os.path.join(cwd, os.path.expanduser(str(f))) for f in (proj.get("env_files") or [])]
+    env_files += [rc.expand(f) for f in args.env_file]
+
+    reg = registry()
+    entries = live_entries(reg)
+    me = rc.session_id()
+    for d in entries:
+        if d.get("name") == args.name and d.get("session") == me:
+            sys.stderr.write(
+                f"dev-server: this session already runs '{args.name}' (port {d.get('port') or '-'}, pid {d.get('pid')}); "
+                f"`dev-server stop {args.name}` first\n"
+            )
+            return EXIT_TAKEN
+    if port is not None:
+        who = owner_text(port, entries)
+        if who:
+            sys.stderr.write(f"dev-server: port {port} is taken by {who}. Pick another port with --port.\n")
+            return EXIT_TAKEN
+
+    env, removed = child_env(dict(os.environ), strip_patterns(cfg), env_files, overrides, port)
+    shown_env = dict(overrides)
+    if port is not None and "PORT" not in overrides:
+        shown_env["PORT"] = str(port)
+    log_path = os.path.join(rc.cache_dir("dev-servers"), f"{args.name}-{port if port is not None else rc.session_key()}.log")
+
+    if args.dry_run:
+        print(f"would run: {shlex.join(cmd)}")
+        print(f"  cwd {cwd}")
+        print(f"  port {port if port is not None else '-'} (free)")
+        print(f"  env {' '.join(f'{k}={v}' for k, v in sorted(shown_env.items())) or '-'}")
+        print(f"  env files {' '.join(env_files) or '-'}")
+        print(f"  removed from env {' '.join(removed) or '-'}")
+        print(f"  log {log_path}")
+        return 0
+
+    log_fh = open(log_path, "wb")  # noqa: SIM115 - handed to the child, closed below
+    log_fh.write(f"# dev-server {args.name}: {shlex.join(cmd)} (cwd {cwd})\n".encode())
+    log_fh.flush()
+    try:
+        child = subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+        )
+    except OSError as e:
+        log_fh.close()
+        rc.die(f"could not start {cmd[0]}: {e}")
+    log_fh.close()
+    key = f"{args.name}-{child.pid}"
+    with reg.locked():
+        reg.write(
+            key,
+            {
+                "name": args.name,
+                "port": port,
+                "pgid": child.pid,
+                "cwd": cwd,
+                "cmd": cmd,
+                "env": overrides,
+                "env_files": env_files,
+                "log": log_path,
+                "runner_pid": os.getpid(),
+            },
+            pid=child.pid,
+            session=me,
+        )
+    print(f"dev-server: {args.name} pid {child.pid} port {port if port is not None else '-'} cwd {cwd}", flush=True)
+    print(f"dev-server: log {log_path}", flush=True)
+    if overrides:
+        print(f"dev-server: env {' '.join(f'{k}={v}' for k, v in sorted(overrides.items()))}", flush=True)
+    return follow(args.name, child, log_path, key, reg, grace_seconds(cfg))
+
+
+def follow(name: str, child: subprocess.Popen, log_path: str, key: str, reg: rc.Leases, grace: float) -> int:
+    """Echo the log until the server exits; forward SIGTERM/SIGINT/SIGHUP to its group. The
+    server writes to the log file itself, so it keeps running if this process dies."""
+    got = []
+
+    def on_signal(signum: int, _frame: object) -> None:
+        got.append(signum)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+    out = getattr(sys.stdout, "buffer", None)
+    stopping = False
+    try:
+        with open(log_path, "rb") as fh:
+            while True:
+                chunk = fh.read(65536)
+                if chunk and out is not None:
+                    try:
+                        out.write(chunk)
+                        out.flush()
+                    except (BrokenPipeError, OSError):
+                        out = None
+                if got and not stopping:
+                    stopping = True
+                    stop_entry({"pid": child.pid, "pgid": child.pid, "pid_start": rc.proc_start(child.pid)}, grace, child)
+                if child.poll() is not None:
+                    rest = fh.read()
+                    if rest and out is not None:
+                        try:
+                            out.write(rest)
+                            out.flush()
+                        except (BrokenPipeError, OSError):
+                            pass
+                    break
+                if not chunk:
+                    time.sleep(0.2)
+    finally:
+        if child.poll() is None and group_alive(child.pid):
+            stop_entry({"pid": child.pid, "pgid": child.pid, "pid_start": rc.proc_start(child.pid)}, grace, child)
+        with reg.locked():
+            reg.remove(key)
+    code = child.returncode if child.returncode is not None else 1
+    sys.stderr.write(f"dev-server: {name} exited ({f'signal {-code}' if code < 0 else code})\n")
+    if got:
+        return 128 + got[0]
+    return code if code >= 0 else 128 - code
+
+
+def _uptime(seconds: int) -> str:
+    s = max(0, seconds)
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    cfg = load_cfg()
+    entries = live_entries(registry())
+    me = rc.session_id()
+    servers = []
+    for d in entries:
+        port = d.get("port")
+        servers.append(
+            {
+                "name": d.get("name"),
+                "port": port,
+                "listening": bool(port) and port_open(int(port)),
+                "session": rc.session_key(d.get("session", "")),
+                "this_session": d.get("session") == me,
+                "pid": d.get("pid"),
+                "cwd": d.get("cwd"),
+                "uptime_seconds": int(time.time() - d.get("created", time.time())),
+                "env": d.get("env") or {},
+                "log": d.get("log"),
+                "cmd": d.get("cmd"),
+            }
+        )
+    taken = {d.get("port") for d in entries}
+    untracked = []
+    for p in watch_ports(cfg):
+        if p in taken:
+            continue
+        for proc in listeners(p):
+            untracked.append({"port": p, "pid": proc["pid"], "cmd": proc["cmd"], "cwd": proc["cwd"]})
+    if args.json:
+        print(json.dumps({"servers": servers, "untracked": untracked}, indent=1))
+        return 0
+    if not servers and not untracked:
+        print("no dev servers")
+        return 0
+    if servers:
+        print(f"{'NAME':<14} {'PORT':<6} {'SESSION':<10} {'UPTIME':<7} CWD")
+        for s in servers:
+            sess = s["session"] + ("*" if s["this_session"] else "")
+            port = str(s["port"] or "-") + ("" if s["listening"] or not s["port"] else "?")
+            print(f"{s['name']:<14} {port:<6} {sess:<10} {_uptime(s['uptime_seconds']):<7} {home_short(s['cwd'] or '')}")
+            if s["env"]:
+                print(f"{'':<14} env {' '.join(f'{k}={v}' for k, v in sorted(s['env'].items()))}")
+        print("(* this session; ? not listening yet)")
+    for u in untracked:
+        who = f"pid {u['pid']} ({(u['cmd'] or '?')[:80]}), cwd {home_short(u['cwd']) or '?'}" if u["pid"] else "an uninspectable process"
+        print(f"port {u['port']}: untracked, {who}: not started by dev-server (likely started by hand)")
+    return 0
+
+
+def _under(path: str, root: str) -> bool:
+    path, root = os.path.realpath(path), os.path.realpath(root)
+    return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    cfg = load_cfg()
+    if sum(bool(x) for x in (args.names, args.cwd, args.all)) > 1:
+        rc.die("give NAMEs, --cwd or --all, not more than one", 2)
+    reg = registry()
+    entries = live_entries(reg)
+    me = rc.session_id()
+    if args.all:
+        targets = entries
+    elif args.cwd:
+        targets = [d for d in entries if _under(d.get("cwd", ""), rc.expand(args.cwd))]
+    else:
+        mine = [d for d in entries if d.get("session") == me]
+        targets = [d for d in mine if not args.names or d.get("name") in args.names]
+    missing = [n for n in args.names if n not in {d.get("name") for d in targets}]
+    if not targets:
+        print("nothing to stop")
+    for d in targets:
+        label = f"{d.get('name')} (pid {d.get('pid')}, port {d.get('port') or '-'}, session {rc.session_key(d.get('session', ''))})"
+        if args.dry_run:
+            print(f"would stop {label}")
+            continue
+        result = stop_entry(d, grace_seconds(cfg))
+        with reg.locked():
+            reg.remove(d["key"])
+        print(f"{result}: {label}")
+    for n in missing:
+        sys.stderr.write(f"dev-server: this session has no server named {n!r} (`dev-server ls`)\n")
+    return 1 if missing else 0
+
+
+def http_answers(port: int, timeout: float = 2.0) -> bool:
+    """True once localhost:port answers HTTP with any status, or accepts TCP and replies with
+    something that isn't HTTP."""
+    try:
+        with urllib.request.urlopen(f"http://localhost:{port}/", timeout=timeout):
+            return True
+    except urllib.error.HTTPError:
+        return True
+    except (urllib.error.URLError, ConnectionError, socket.timeout, TimeoutError):
+        return False
+    except Exception:  # noqa: BLE001 - e.g. BadStatusLine: something non-HTTP answered
+        return True
+
+
+def cmd_wait(args: argparse.Namespace) -> int:
+    deadline = time.time() + args.timeout
+    while True:
+        up = port_open(args.port) if args.tcp else http_answers(args.port)
+        if up:
+            print(f"up: localhost:{args.port}")
+            return 0
+        if time.time() >= deadline:
+            sys.stderr.write(f"dev-server: not up after {args.timeout:g}s: localhost:{args.port}\n")
+            return 1
+        time.sleep(min(0.5, max(0.0, deadline - time.time())))
+
+
+def tail(path: str, n: int) -> list:
+    with open(path, "rb") as fh:
+        fh.seek(0, os.SEEK_END)
+        size = fh.tell()
+        block = 65536
+        data = b""
+        while size > 0 and data.count(b"\n") <= n:
+            step = min(block, size)
+            size -= step
+            fh.seek(size)
+            data = fh.read(step) + data
+    return data.decode("utf-8", "replace").splitlines()[-n:] if n > 0 else []
+
+
+def cmd_logs(args: argparse.Namespace) -> int:
+    entries = [d for d in live_entries(registry()) if d.get("name") == args.name]
+    entries.sort(key=lambda d: d.get("session") != rc.session_id())  # this session's first
+    path = entries[0].get("log") if entries else None
+    if not path:
+        logs = glob.glob(os.path.join(rc.cache_dir("dev-servers"), glob.escape(args.name) + "-*.log"))
+        path = max(logs, key=os.path.getmtime) if logs else None
+    if not path or not os.path.exists(path):
+        rc.die(f"no log for {args.name!r} (`dev-server ls`)")
+    if not entries:
+        sys.stderr.write(f"dev-server: {args.name} is not running; last log {path}\n")
+    for line in tail(path, args.n):
+        print(line)
+    return 0
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="dev-server", description=__doc__.split("\n\n")[0], epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+
+    p = sub.add_parser(
+        "run",
+        usage="dev-server run NAME [--port N] [--cwd DIR] [--env K=V]... [--env-file F]... [--dry-run] [-- CMD...]",
+        help="run a server in the foreground, tracked and logged",
+        description="Run CMD (everything after --; default [dev_server.NAME] cmd in .roommates.toml) as a tracked server.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("name", help="a short name: web, api, worker")
+    p.add_argument("--port", type=int, help="the port it listens on: refused if taken, exported as PORT")
+    p.add_argument("--cwd", help="directory to run in (default: here, or [dev_server.NAME] cwd)")
+    p.add_argument("--env", action="append", default=[], metavar="KEY=VAL", help="set a variable (recorded and shown by ls: no secrets)")
+    p.add_argument(
+        "--env-file", action="append", default=[], metavar="FILE", help="KEY=VAL file loaded before --env (values never recorded)"
+    )
+    p.add_argument("--dry-run", action="store_true", help="say what would run, start nothing")
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("ls", help="every session's servers, plus untracked listeners on watched ports")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+
+    p = sub.add_parser("stop", help="stop servers (this session's by default); never touches untracked processes")
+    p.add_argument("names", nargs="*", metavar="NAME", help="this session's servers to stop (default: all of this session's)")
+    p.add_argument("--cwd", help="stop every server started under DIR, from any session")
+    p.add_argument("--all", action="store_true", help="stop every tracked server, from any session")
+    p.add_argument("--dry-run", action="store_true", help="say what would stop")
+    p.set_defaults(fn=cmd_stop)
+
+    p = sub.add_parser("wait", help="block until localhost:PORT answers")
+    p.add_argument("port", type=int)
+    p.add_argument("--timeout", type=float, default=120, help="seconds (default 120)")
+    p.add_argument("--tcp", action="store_true", help="a TCP connect is enough (for servers that don't speak HTTP)")
+    p.set_defaults(fn=cmd_wait)
+
+    p = sub.add_parser("logs", help="the last lines of a server's log")
+    p.add_argument("name")
+    p.add_argument("-n", type=int, default=50, help="lines (default 50)")
+    p.set_defaults(fn=cmd_logs)
+
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd: list = []
+    if "--" in argv:  # everything after the first -- is the server's command, untouched
+        i = argv.index("--")
+        argv, cmd = argv[:i], argv[i + 1 :]
+    args = ap.parse_args(argv)
+    args.cmd = cmd
+    if not getattr(args, "fn", None):
+        ap.print_help()
+        return 2
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
