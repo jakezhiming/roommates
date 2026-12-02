@@ -3,6 +3,7 @@
 import datetime as dt
 import importlib.util
 import os
+import sys
 
 import pytest
 
@@ -170,9 +171,10 @@ def test_process_state_from_registry():
     write_registry(SID_A, os.getpid(), name="demo: checkout flow", proc_start=sd.rc.proc_start(os.getpid()), status="busy")
     r = run_cli("session-digest", "aaaa")
     assert f"- Process: running (pid {os.getpid()}, busy)" in r.stdout
-    write_registry(SID_A, os.getpid(), proc_start="1")  # same pid, different start: a reused pid
-    r = run_cli("session-digest", "aaaa")
-    assert "- Process: not running" in r.stdout
+    if sys.platform.startswith("linux"):  # only Linux start tokens are comparable; elsewhere the pid decides
+        write_registry(SID_A, os.getpid(), proc_start="1")  # same pid, different start: a reused pid
+        r = run_cli("session-digest", "aaaa")
+        assert "- Process: not running" in r.stdout
     os.unlink(os.path.join(os.environ["CLAUDE_CONFIG_DIR"], "sessions", f"{os.getpid()}.json"))
     write_registry(SID_A, dead_pid())
     assert "- Process: not running" in run_cli("session-digest", "aaaa").stdout
