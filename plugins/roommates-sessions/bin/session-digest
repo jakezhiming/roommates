@@ -1,0 +1,579 @@
+#!/usr/bin/env python3
+"""Short digest of another Claude Code session, so a new session can pick its work up.
+
+  session-digest                       list recent sessions, newest first
+  session-digest <title words | id>    print the digest of one session
+  session-digest <query> --out FILE    write the digest to FILE, print only its header
+
+A query is an id prefix (`3f2a9c1e`), title words (`checkout flow`), or a pasted
+"<title> (<full id>)". Several matches are listed and the command exits 2.
+
+The digest keeps what a new session can't cheaply rediscover: the latest compaction summary,
+the user's messages and the assistant's replies since then (tool output left out, long text
+trimmed), commands run, files edited, PR links, the last directory and branch, the live state of
+the worktrees it touched, whether its process still runs and whether its prompt cache is likely
+still warm. It reads transcripts under $CLAUDE_CONFIG_DIR (default ~/.claude)/projects and the
+session registry in .../sessions. It never writes there.
+
+Options:
+  --out FILE        write the digest body to FILE and print its header
+  --limit N         sessions to list (default 15)
+  --max-chars N     body budget (default: [sessions] digest_max_chars, 24000)
+
+Exit codes: 0 ok, 1 no match or error, 2 several sessions match (they are listed).
+
+Examples:
+  session-digest
+  session-digest checkout flow
+  session-digest 3f2a9c1e --out /tmp/digest.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+DEFAULT_MAX_CHARS = 24000
+LIST_LIMIT = 15
+SEARCH_NEWEST = 400  # titles are read from this many newest transcripts when searching
+TAIL_BYTES = 1024 * 1024  # end of a transcript read for the listing (last reply, cache state)
+TITLE_TAIL_BYTES = 128 * 1024
+HEAD_BYTES = 256 * 1024
+TTL = {"5m": 300, "1h": 3600}
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+# Records the CLI writes for slash commands and background events, not things the user typed.
+NOISE = re.compile(r"^\s*<(command-name|command-message|command-args|local-command-stdout|local-command-caveat|task-notification)\b")
+PR_URL = re.compile(r"https?://[\w.-]+/[\w.-]+/[\w.-]+/(?:pull|merge_requests)/\d+")
+WORKTREE = re.compile(r"^(.+?/\.claude/worktrees/[^/]+)")
+EDIT_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
+
+
+# ---------------------------------------------------------------------------------------------
+# Where things are
+# ---------------------------------------------------------------------------------------------
+
+
+def claude_dir() -> str:
+    return rc.expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+
+
+def transcripts(cdir: str) -> dict:
+    """Session id -> transcript path (the newest when a session has several)."""
+    out: dict = {}
+    for p in glob.glob(os.path.join(cdir, "projects", "*", "*.jsonl")):
+        sid = os.path.basename(p)[: -len(".jsonl")]
+        try:
+            m = os.path.getmtime(p)
+        except OSError:
+            continue
+        if sid not in out or m > out[sid][1]:
+            out[sid] = (p, m)
+    return out
+
+
+def registry(cdir: str) -> dict:
+    """Session id -> Claude Code's own record of the session's process (newest when several)."""
+    out: dict = {}
+    for f in glob.glob(os.path.join(cdir, "sessions", "*.json")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        sid = d.get("sessionId") if isinstance(d, dict) else None
+        if sid and (sid not in out or (d.get("updatedAt") or 0) > (out[sid].get("updatedAt") or 0)):
+            out[sid] = d
+    return out
+
+
+def process_alive(rec: dict) -> bool:
+    """Is the session's recorded process still running? On Linux the recorded start token is
+    compared too, so a reused pid doesn't count; elsewhere the pid alone decides."""
+    pid = rec.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    start = rec.get("procStart")
+    same_format = sys.platform.startswith("linux") and isinstance(start, str) and start.isdigit()
+    return rc.pid_alive(pid, start if same_format else None)
+
+
+# ---------------------------------------------------------------------------------------------
+# Reading transcripts (streamed; a transcript can run to hundreds of MB)
+# ---------------------------------------------------------------------------------------------
+
+
+def _parse(line: str) -> dict | None:
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def iter_records(path: str) -> Iterator[dict]:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            d = _parse(line)
+            if d is not None:
+                yield d
+
+
+def tail_records(path: str, nbytes: int) -> list:
+    """Records in the last `nbytes` of the file (a cut first line is skipped)."""
+    with open(path, "rb") as fh:
+        fh.seek(0, 2)
+        end = fh.tell()
+        fh.seek(max(0, end - nbytes))
+        data = fh.read()
+    lines = data.decode("utf-8", "replace").split("\n")
+    if end > nbytes:
+        lines = lines[1:]
+    return [d for d in map(_parse, lines) if d]
+
+
+def head_records(path: str, nbytes: int = HEAD_BYTES) -> list:
+    with open(path, "rb") as fh:
+        data = fh.read(nbytes)
+    lines = data.decode("utf-8", "replace").split("\n")
+    if len(data) == nbytes:
+        lines = lines[:-1]
+    return [d for d in map(_parse, lines) if d]
+
+
+def text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def user_text(rec: dict) -> str:
+    """What the user typed in a `user` record, or '' for tool output, meta and command noise."""
+    if rec.get("isMeta") or rec.get("isCompactSummary"):
+        return ""
+    body = REMINDER.sub("", text_of((rec.get("message") or {}).get("content"))).strip()
+    return "" if NOISE.match(body) else body
+
+
+def parse_ts(s) -> dt.datetime | None:
+    if not isinstance(s, str):
+        return None
+    try:
+        t = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def fmt_time(t: dt.datetime | None, tz: dt.tzinfo | None = None) -> str:
+    """'2026-12-02 14:05 GMT+1' in the local timezone (or `tz`)."""
+    if t is None:
+        return "?"
+    local = t.astimezone(tz)
+    mins = int((local.utcoffset() or dt.timedelta(0)).total_seconds() // 60)
+    h, m = divmod(abs(mins), 60)
+    label = "GMT" if mins == 0 else f"GMT{'+' if mins > 0 else '-'}{h}" + (f":{m:02d}" if m else "")
+    return local.strftime("%Y-%m-%d %H:%M ") + label
+
+
+def title_of(path: str, rec: dict | None = None) -> str:
+    """The session's title: its latest custom title, else the registry name, else an old-style
+    `summary` record, else the first thing the user typed."""
+    title = ""
+    for d in tail_records(path, TITLE_TAIL_BYTES):
+        if d.get("type") == "custom-title" and d.get("customTitle"):
+            title = str(d["customTitle"])
+    if title:
+        return title
+    if rec and rec.get("name"):
+        return str(rec["name"])
+    first = ""
+    for d in head_records(path):
+        if d.get("type") == "summary" and d.get("summary"):
+            return str(d["summary"])
+        if not first and d.get("type") == "user" and not d.get("isSidechain"):
+            first = user_text(d)
+    return " ".join(first.split())[:70]
+
+
+class CacheInfo:
+    """When the session's last main-thread reply was written, its context size, and which cache
+    TTL its prompt cache was written with (None when the transcript doesn't say)."""
+
+    def __init__(self, at: dt.datetime | None = None, ttl: str | None = None, context: int = 0, cwd: str = ""):
+        self.at, self.ttl, self.context, self.cwd = at, ttl, context, cwd
+
+
+def cache_info(records: list) -> CacheInfo:
+    info = CacheInfo()
+    for d in reversed(records):
+        if not info.cwd and d.get("cwd") and not d.get("isSidechain"):
+            info.cwd = d["cwd"]
+        if d.get("type") != "assistant" or d.get("isSidechain"):
+            continue
+        u = (d.get("message") or {}).get("usage")
+        if not isinstance(u, dict):
+            continue
+        if info.at is None:
+            info.at = parse_ts(d.get("timestamp"))
+            info.context = sum(int(u.get(k) or 0) for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+        cc = u.get("cache_creation") or {}
+        if (cc.get("ephemeral_1h_input_tokens") or 0) > 0:
+            info.ttl = "1h"
+        elif (cc.get("ephemeral_5m_input_tokens") or 0) > 0:
+            info.ttl = "5m"
+        if info.ttl:
+            break
+    return info
+
+
+def cache_text(info: CacheInfo, now: dt.datetime) -> str:
+    """Warm or cold, as an estimate: a cache entry lives for its TTL after its last use."""
+    if info.at is None:
+        return "unknown (no reply recorded)"
+    ttl = info.ttl or "5m"
+    note = f"{ttl} cache" if info.ttl else "5m cache assumed"
+    left = info.at.timestamp() + TTL[ttl] - now.timestamp()
+    if left > 0:
+        return f"warm, ~{max(1, int(left // 60))} min left ({note}, estimate)"
+    return f"cold since {fmt_time(info.at + dt.timedelta(seconds=TTL[ttl]))} ({note}, estimate)"
+
+
+# ---------------------------------------------------------------------------------------------
+# Finding sessions
+# ---------------------------------------------------------------------------------------------
+
+
+class Session:
+    def __init__(self, sid: str, path: str, mtime: float, rec: dict | None):
+        self.sid, self.path, self.mtime, self.rec = sid, path, mtime, rec or {}
+        self._title: str | None = None
+        self._info: CacheInfo | None = None
+
+    @property
+    def title(self) -> str:
+        if self._title is None:
+            self._title = title_of(self.path, self.rec)
+        return self._title
+
+    @property
+    def info(self) -> CacheInfo:
+        if self._info is None:
+            self._info = cache_info(tail_records(self.path, TAIL_BYTES))
+        return self._info
+
+    @property
+    def last_active(self) -> dt.datetime:
+        """The last main-thread reply; the transcript's mtime when there is none. (The app also
+        appends bookkeeping records, so the mtime alone can be days after the last turn.)"""
+        return self.info.at or dt.datetime.fromtimestamp(self.mtime, dt.timezone.utc)
+
+
+def sessions(cdir: str, exclude: str = "") -> list:
+    """Every session with a transcript, newest first, without the calling session."""
+    regs = registry(cdir)
+    out = [Session(sid, p, m, regs.get(sid)) for sid, (p, m) in transcripts(cdir).items() if sid != exclude]
+    return sorted(out, key=lambda s: -s.mtime)
+
+
+def find(query: str, cands: list) -> list:
+    q = query.strip().lower()
+    pasted = UUID.search(q)
+    if pasted:
+        q = pasted.group(0)
+    if re.fullmatch(r"[0-9a-f-]{4,}", q):
+        by_id = [s for s in cands if s.sid.lower().startswith(q)]
+        if by_id:
+            return by_id
+    words = q.split()
+    if not words:
+        return []
+    return [s for s in cands[:SEARCH_NEWEST] if all(w in s.title.lower() for w in words)]
+
+
+def listing(cands: list, now: dt.datetime, limit: int) -> str:
+    """One line per session, by last reply. Only the 3*limit newest transcripts (by mtime) are
+    read, so listing stays fast with thousands of them."""
+    rows = []
+    home = os.path.expanduser("~")
+    for s in sorted(cands[: limit * 3], key=lambda s: s.last_active, reverse=True)[:limit]:
+        where = s.rec.get("cwd") or s.info.cwd or "?"
+        if where.startswith(home + os.sep):
+            where = "~" + where[len(home) :]
+        cache = cache_text(s.info, now).split(" (")[0]
+        rows.append(
+            f"{fmt_time(s.last_active)}  {s.sid[:8]}  {s.title or '(untitled)'}  [{where}]  cache {cache}"
+            + (f", {s.info.context // 1000}k context" if s.info.context else "")
+            + (", running" if s.rec and process_alive(s.rec) else "")
+        )
+    return "\n".join(rows) if rows else "(no sessions found)"
+
+
+# ---------------------------------------------------------------------------------------------
+# The digest
+# ---------------------------------------------------------------------------------------------
+
+
+def clip(s: str, n: int) -> str:
+    """Keep the start and the end of long text (replies end with what's left to do)."""
+    s = s.strip()
+    if len(s) <= n:
+        return s
+    head = max(0, n * 3 // 5)
+    tail = max(0, n - head)
+    return s[:head].rstrip() + f"\n[... {len(s) - n} chars cut ...]\n" + s[len(s) - tail :].lstrip()
+
+
+def quote(s: str) -> str:
+    """Quote a message so its own headings and lists can't be read as the digest's structure."""
+    return "\n".join("> " + line if line else ">" for line in s.splitlines())
+
+
+class Turn:
+    def __init__(self, user: str, at: dt.datetime | None):
+        self.user, self.at = user, at
+        self.replies: list = []
+        self.commands: list = []
+
+
+class Caps:
+    """Per-part limits, scaled from the body budget."""
+
+    def __init__(self, budget: int):
+        self.budget = budget
+        self.summary = max(1500, budget // 3)
+        self.user = max(600, budget // 12)
+        self.reply = max(600, budget // 12)
+        self.last_reply = max(1200, budget // 4)
+        self.old_reply = 400
+        self.full_turns = 6
+        self.max_turns = max(50, budget // 100)
+
+
+def git(cwd: str, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", cwd, *args], capture_output=True, text=True, timeout=10, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.rstrip("\n") if r.returncode == 0 else None
+
+
+def worktree_state(path: str) -> list:
+    """Live state of a checkout the session worked in: branch, ahead/behind, `git status --short`."""
+    if not os.path.isdir(path):
+        return [f"- {path}: gone"]
+    top = git(path, "rev-parse", "--show-toplevel")
+    if top is None:
+        return [f"- {path}: not a git checkout"]
+    branch = git(path, "rev-parse", "--abbrev-ref", "HEAD") or "?"
+    counts = git(path, "rev-list", "--left-right", "--count", "@{upstream}...HEAD")
+    if counts and len(counts.split()) == 2:
+        behind, ahead = counts.split()
+        sync = f"{ahead} ahead, {behind} behind upstream"
+    else:
+        sync = "no upstream"
+    status = (git(path, "status", "--short") or "").splitlines()
+    lines = [f"- {top} on {branch}: {sync}, {len(status)} uncommitted"]
+    lines += [f"    {x}" for x in status[:15]]
+    if len(status) > 15:
+        lines.append(f"    (+{len(status) - 15} more)")
+    return lines
+
+
+def process_text(s: Session, now: dt.datetime) -> str:
+    idle = int(max(0, now.timestamp() - s.mtime) // 60)
+    if s.rec and process_alive(s.rec):
+        status = s.rec.get("status")
+        return f"running (pid {s.rec.get('pid')}{', ' + status if status else ''})"
+    if not s.rec and idle < 5:
+        return f"may still be running (not in the session registry; transcript written {idle} min ago)"
+    return f"not running (transcript last written {idle} min ago)"
+
+
+def digest(s: Session, now: dt.datetime, budget: int, scratch_prefix: str | None = None) -> tuple:
+    """(header, body) for one session. The body stays within `budget` characters: the header,
+    the compaction summary and the newest turns are kept; the oldest turns are dropped first."""
+    caps = Caps(budget)
+    scratch = scratch_prefix if scratch_prefix is not None else os.path.join(tempfile.gettempdir(), "claude-")
+    summary = ""
+    turns: list = []
+    edited: dict = {}
+    prs: dict = {}
+    cwds: dict = {}
+    cwd = branch = ""
+    first = last = None
+    compactions = early_dropped = 0
+
+    for d in iter_records(s.path):
+        t = d.get("type")
+        if t == "pr-link" and isinstance(d.get("prUrl"), str):
+            prs[d["prUrl"]] = True
+        if t not in ("user", "assistant") or d.get("isSidechain"):
+            continue
+        at = parse_ts(d.get("timestamp"))
+        first = first or at
+        last = at or last
+        if d.get("cwd"):
+            cwd = d["cwd"]
+            cwds[cwd] = True
+        branch = d.get("gitBranch") or branch
+        content = (d.get("message") or {}).get("content")
+        if t == "user":
+            if d.get("isCompactSummary"):
+                summary, turns, compactions, early_dropped = text_of(content), [], compactions + 1, 0
+                continue
+            body = user_text(d)
+            if body:
+                for u in PR_URL.findall(body):
+                    prs[u] = True
+                turns.append(Turn(clip(body, caps.user), at))
+                if len(turns) > caps.max_turns:  # only the newest can fit the budget anyway
+                    turns.pop(0)
+                    early_dropped += 1
+            continue
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get("type") == "text" and b.get("text", "").strip() and turns:
+                for u in PR_URL.findall(b["text"]):
+                    prs[u] = True
+                turns[-1].replies = (turns[-1].replies + [clip(b["text"], caps.last_reply)])[-5:]
+            elif b.get("type") == "tool_use":
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                fp = inp.get("file_path") or inp.get("notebook_path")
+                if b.get("name") in EDIT_TOOLS and isinstance(fp, str):
+                    edited[fp] = edited.get(fp, 0) + 1
+                elif b.get("name") == "Bash" and turns:
+                    cmd = str(inp.get("command") or "")
+                    for u in PR_URL.findall(cmd):
+                        prs[u] = True
+                    turns[-1].commands = (turns[-1].commands + [str(inp.get("description") or cmd[:120]).strip()])[-12:]
+
+    info = s.info
+    files = [(p, n) for p, n in sorted(edited.items(), key=lambda x: -x[1]) if not p.startswith(scratch)]
+    places = {m.group(1) for p in list(edited) + list(cwds) for m in [WORKTREE.match(p)] if m}
+    if cwd:
+        places.add(cwd)
+    title = s.title or "(untitled)"
+
+    head = [
+        f"# Session digest: {title}",
+        f"- Session id: {s.sid}",
+        f"- Active: {fmt_time(first)} to {fmt_time(last)}",
+        f"- Process: {process_text(s, now)}",
+        f"- Prompt cache: {cache_text(info, now)}" + (f"; last context {info.context // 1000}k tokens" if info.context else ""),
+        f"- Last directory: {cwd or '?'}" + (f" (branch {branch})" if branch and branch != "HEAD" else ""),
+        f"- PRs: {', '.join(prs) if prs else 'none recorded'}",
+        "- Files edited: "
+        + (", ".join(f"{p} ({n})" for p, n in files[:25]) or "none")
+        + (f" (+{len(files) - 25} more)" if len(files) > 25 else ""),
+        f"- Transcript: {s.path} (don't read it whole; grep it for one detail)",
+        "- Checkouts it worked in, state now:",
+    ]
+    for p in sorted(places)[:8]:
+        head += worktree_state(p)
+    if len(places) > 8:
+        head.append(f"  (+{len(places) - 8} more)")
+    header = "\n".join(head)
+
+    sections = [header, ""]
+    if summary:
+        sections += ["## Compaction summary (stands in for everything before the turns below)", quote(clip(summary, caps.summary)), ""]
+
+    def render(k: int, turn: Turn) -> str:
+        newest = k == len(turns) - 1
+        full = k >= len(turns) - caps.full_turns
+        out = [f"### User ({fmt_time(turn.at)})", quote(turn.user)]
+        if turn.commands:
+            out.append("Commands run: " + "; ".join(c for c in turn.commands if c))
+        if turn.replies:
+            if full and len(turn.replies) > 1:
+                out += ["Assistant, progress notes:", quote(" / ".join(clip(r, 300) for r in turn.replies[:-1]))]
+            cap = caps.last_reply if newest else caps.reply if full else caps.old_reply
+            out += ["Assistant, last reply:", quote(clip(turn.replies[-1], cap))]
+        return "\n".join(out)
+
+    used = len("\n".join(sections)) + 80
+    kept: list = []
+    for k in range(len(turns) - 1, -1, -1):
+        part = render(k, turns[k])
+        if kept and used + len(part) + 2 > budget:
+            break
+        if not kept and used + len(part) > budget:
+            part = clip(part, max(400, budget - used))
+        kept.insert(0, part)
+        used += len(part) + 2
+    dropped = len(turns) - len(kept) + early_dropped
+    since = "the last compaction" if compactions else "the start"
+    heading = f"## Turns since {since}" + (f" ({dropped} older turns dropped to fit {budget} chars)" if dropped else "")
+    body = "\n".join(sections) + heading + "\n\n" + "\n\n".join(kept) + "\n"
+    return header, body
+
+
+# ---------------------------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------------------------
+
+
+def budget_from(cfg: dict, override: int | None) -> int:
+    v = override if override is not None else rc.get(cfg, "sessions.digest_max_chars", DEFAULT_MAX_CHARS)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 2000:
+        rc.die(f"digest_max_chars must be a whole number of at least 2000, got {v!r}")
+    return v
+
+
+def main(argv: list | None = None, now: dt.datetime | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="session-digest", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("query", nargs="*", help="title words, an id prefix, or a pasted '<title> (<id>)'")
+    ap.add_argument("--out", help="write the digest body here and print only its header")
+    ap.add_argument("--limit", type=int, default=LIST_LIMIT, help="sessions to list (default 15)")
+    ap.add_argument("--max-chars", type=int, help="body budget in characters")
+    a = ap.parse_args(argv)
+    now = now or dt.datetime.now(dt.timezone.utc)
+    try:
+        cfg = rc.load_config()
+    except rc.TomlError as e:
+        rc.die(f"bad config {rc.config_path()}: {e}")
+    budget = budget_from(cfg, a.max_chars)
+    cdir = claude_dir()
+    if not os.path.isdir(os.path.join(cdir, "projects")):
+        rc.die(f"no transcripts under {cdir}/projects (set CLAUDE_CONFIG_DIR if Claude Code keeps them elsewhere)")
+    cands = sessions(cdir, exclude=rc.session_id())
+    if not a.query:
+        print(listing(cands, now, a.limit))
+        return 0
+    query = " ".join(a.query)
+    hits = find(query, cands)
+    if not hits:
+        print(f'No session matches "{query}". Recent sessions:\n' + listing(cands, now, a.limit))
+        return 1
+    if len(hits) > 1:
+        print(f"{len(hits)} sessions match; pick one by id:\n" + listing(hits, now, a.limit))
+        return 2
+    header, body = digest(hits[0], now, budget)
+    if a.out:
+        rc.atomic_write(rc.expand(a.out), body)
+        print(header + f"\n- Digest: {a.out} ({len(body)} chars, about {len(body) // 4000 + 1}k tokens)")
+    else:
+        sys.stdout.write(body)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
