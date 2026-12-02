@@ -25,14 +25,16 @@ Every command has `--help` with examples, and everything that writes has `--dry-
 `/roommates:setup` walks through the rest and asks before each step: it checks what's installed
 and what's missing, writes the config, links the CLIs and installs the services you pick. You can
 do the same by hand with the commands below. Inside a session the plugin's `bin/` is on PATH, so
-`roommates` just works there; outside one, run `roommates link` first or call
-`python3 <plugin dir>/bin/roommates`.
+`roommates` just works there; outside one, run `roommates link` first, through the installed
+copy: `python3 ~/.claude/plugins/cache/roommates/roommates/*/bin/roommates link` (with one
+version installed, the `*` matches only it).
 
 Which plugins the commands act on: the ones Claude Code installed from the `roommates`
 marketplace, read from `~/.claude/plugins/installed_plugins.json` (or the newest version in the
 plugin cache when that file is missing). `--plugin-dir DIR` adds a plugin folder, and
 `--from-checkout` uses the `plugins/` of the repo checkout the command runs from; both win over an
-installed plugin of the same name, which is how I test a change before releasing it.
+installed plugin of the same name, which is how I test a change before releasing it. Both go
+after the subcommand: `roommates doctor --from-checkout`, not `roommates --from-checkout doctor`.
 
 ## doctor
 
@@ -87,6 +89,7 @@ roommates config init --force       # replace it; the old one is kept as config.
 roommates config show               # every key in effect, and whether it is a default
 roommates config validate           # check it; exit 1 on errors
 roommates config edit               # $VISUAL or $EDITOR, then validate
+roommates config path               # print the path of the file in effect ($ROOMMATES_CONFIG or the default)
 ```
 
 `init` stitches every installed plugin's `config.example.toml` together in a fixed order (core,
@@ -198,17 +201,50 @@ changed and that were running.
 
 ## Uninstall everything
 
+Stop what is running first, while the CLIs are still there:
+
+- **The dedicated Chrome.** Close its windows. From a shell on Linux or macOS,
+  `pkill -f '[r]oommates/chrome-profile'` stops it (the brackets keep `pkill` from matching its
+  own shell; with your own `[browser] profile_dir`, match that path instead). On WSL2 it is
+  Windows Chrome, so close it on the Windows side (with `wsl_use_linux_chrome = true` it is a
+  Linux Chrome, and the `pkill` works).
+- **The shared browser server.** `services uninstall` below stops the service; a `browser-mcp`
+  you started in a terminal stops with Ctrl-C.
+- **Test databases and dev servers**: `test-pg stop --all` and `dev-server stop --all`.
+
+Then remove everything, in this order:
+
 ```
 roommates services uninstall --all    # every unit or agent roommates installed, even for removed plugins
 roommates link --remove               # every roommates shim in bin_dir, nothing else
+claude mcp remove --scope user app-dev   # each entry you added with `pg-mcp add-to-claude`
+uv tool uninstall postgres-mcp        # if `pg-mcp install` installed it
+claude plugin uninstall roommates-browser@roommates    # and so on for each plugin, the core last
+claude plugin marketplace remove roommates
 rm -r ~/.config/roommates             # the config and secrets.env, if you won't need them again
-rm -r ~/.local/state/roommates ~/.cache/roommates
-claude plugin uninstall roommates-browser@roommates    # and so on, for each plugin
+rm -r ~/.local/state/roommates ~/.cache/roommates ~/.local/share/roommates
 ```
 
 `services uninstall --all` finds what to remove from the files on disk (units marked
 `# roommates-service`, agents labelled `dev.roommates.*`), so it works after the plugins that
-offered them are gone. Do it before `link --remove`, while the shims still exist to stop cleanly.
+offered them are gone. Do it before `link --remove`, while the shims still exist to stop cleanly,
+and both before uninstalling the core plugin, which takes the `roommates` command with it.
+
+What each folder holds (each moves with its `XDG_*_HOME` variable):
+
+| Folder | What's in it |
+|---|---|
+| `~/.config/roommates/` | `config.toml`, `secrets.env` (database URLs), `config.toml.bak-*` |
+| `~/.local/state/roommates/` | leases (browser windows, dev servers, memory bookings), handoff prompts, `worktree-move` backups, the pill positions, `mem-watch` and hook state |
+| `~/.cache/roommates/` | logs: `hooks.log`, dev-server and Chrome logs, launchd service logs, Playwright's output |
+| `~/.local/share/roommates/` | the dedicated Chrome profile (`chrome-profile/`, which may hold logins you made in it) and the pinned `@playwright/mcp` (`playwright-mcp/`) |
+| `%LOCALAPPDATA%\roommates\` (WSL2, on Windows) | the Windows Chrome profile; delete it from Windows |
+
+Outside those folders roommates writes only what the steps above remove: shims in `bin_dir`,
+unit files in `~/.config/systemd/user/` or agents in `~/Library/LaunchAgents/`, `postgres-mcp` in
+uv's tool folder, and Docker containers named `roommates-test-pg-*`. Paths you chose yourself
+(`$ROOMMATES_CONFIG`, `[browser] profile_dir` or `mcp_dir`) need removing too, and if you
+installed the earlyoom template, undo that by hand.
 
 ## What is untested
 
