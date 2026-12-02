@@ -7,6 +7,12 @@ A service file:
      "kind": "timer", "interval_seconds": 60, "platforms": ["linux", "wsl", "macos"],
      "instances_from": "dev.databases"}       # optional: one instance per [[dev.databases]] entry,
                                               # with {name} in command replaced by its name
+
+Any other key is an error, so a setting the core doesn't apply can't pass for one it does.
+
+A service is named roommates-<word>. systemd units keep that name (roommates-mem-watch.timer,
+roommates-pg-mcp@app-dev.service); launchd labels drop the repeated prefix
+(dev.roommates.mem-watch, dev.roommates.pg-mcp.app-dev).
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import roommates_common as rc
 MARK = "# roommates-service"
 LABEL_PREFIX = "dev.roommates."
 PLATFORMS = ("linux", "wsl", "macos")
+KEYS = {"name", "description", "command", "kind", "interval_seconds", "platforms", "instances_from"}
 WSL_HOWTO = """systemd isn't running in this WSL distro, so there is nothing to install user services into.
 Turn it on once (needs sudo), then restart WSL:
   1. add to /etc/wsl.conf:
@@ -110,6 +117,9 @@ def parse(d, plugin: cp.Plugin, source: str) -> Service:
         raise ValueError(f'{where}: instances_from must be a dotted config key such as "dev.databases"')
     if inst and not any("{name}" in a for a in cmd):
         raise ValueError(f"{where}: instances_from needs {{name}} somewhere in command")
+    unknown = sorted(set(d) - KEYS)
+    if unknown:
+        raise ValueError(f"{where}: unknown key(s) {', '.join(unknown)} (known: {', '.join(sorted(KEYS))})")
     return Service(d, plugin, source)
 
 
@@ -216,7 +226,10 @@ def systemd_targets(svc: Service, instances: list) -> list:
 
 
 def launchd_label(svc_name: str, instance: str = "") -> str:
-    return f"{LABEL_PREFIX}{svc_name}" + (f".{instance}" if instance else "")
+    """dev.roommates.mem-watch, dev.roommates.pg-mcp.app-dev: the service name without its
+    `roommates-` prefix, then the instance."""
+    short = svc_name[len("roommates-") :] if svc_name.startswith("roommates-") else svc_name
+    return f"{LABEL_PREFIX}{short}" + (f".{instance}" if instance else "")
 
 
 def launchd_plist(svc: Service, bin_dir: str, path_env: str, instance: str = "") -> bytes:
@@ -418,9 +431,9 @@ def installed_names(mgr: str) -> list:
     elif mgr == "launchd":
         with contextlib.suppress(OSError):
             for f in os.listdir(agents_dir()):
-                m = re.fullmatch(re.escape(LABEL_PREFIX) + r"(roommates-[a-z0-9-]+)(\..+)?\.plist", f)
+                m = re.fullmatch(re.escape(LABEL_PREFIX) + r"([a-z0-9][a-z0-9-]*)(\..+)?\.plist", f)
                 if m:
-                    names.add(m.group(1))
+                    names.add("roommates-" + m.group(1))
     return sorted(names)
 
 
@@ -450,7 +463,8 @@ def plan_uninstall(names: list, mgr: str) -> Plan:
         for n in names:
             with contextlib.suppress(OSError):
                 for f in sorted(os.listdir(ad)):
-                    if f == f"{LABEL_PREFIX}{n}.plist" or (f.startswith(f"{LABEL_PREFIX}{n}.") and f.endswith(".plist")):
+                    label = launchd_label(n)
+                    if f == f"{label}.plist" or (f.startswith(f"{label}.") and f.endswith(".plist")):
                         plan.cmds.append((["launchctl", "bootout", f"gui/{uid}/{f[:-6]}"], False))
                         plan.deletes.append(os.path.join(ad, f))
     return plan

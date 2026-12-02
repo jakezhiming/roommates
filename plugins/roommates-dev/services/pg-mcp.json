@@ -1,9 +1,8 @@
 {
-  "name": "roommates-pg-mcp-{name}",
-  "description": "Shared Postgres MCP server for database {name} (streamable HTTP on 127.0.0.1)",
+  "name": "roommates-pg-mcp",
+  "description": "Shared Postgres MCP server for one [[dev.databases]] entry (streamable HTTP on 127.0.0.1)",
   "command": ["pg-mcp", "serve", "{name}"],
   "kind": "daemon",
   "instances_from": "dev.databases",
-  "oom_score_adjust": 100,
   "platforms": ["linux", "wsl", "macos"]
 }

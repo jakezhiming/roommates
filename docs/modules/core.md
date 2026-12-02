@@ -135,6 +135,18 @@ Plugins describe their background jobs in `services/*.json`: a **daemon** that i
 (the shared browser MCP server) or a **timer** that runs every N seconds (`mem-watch`, the
 worktree sweep). Nothing is installed unless you name it.
 
+```json
+{"name": "roommates-mem-watch", "description": "Check memory every minute",
+ "command": ["mem-watch"], "kind": "timer", "interval_seconds": 60,
+ "platforms": ["linux", "wsl", "macos"]}
+```
+
+`name` is `roommates-<word>`, `command[0]` is a CLI in the plugin's `bin/`, a timer needs
+`interval_seconds`, and `instances_from` (below) is optional. Any other key is an error, not
+something quietly ignored: a setting the core doesn't apply shouldn't look as if it does. The
+tests load every plugin's real `services/*.json` through this loader, so a spec the core would
+reject fails CI.
+
 ```
 roommates services list
 roommates services install mem-watch --dry-run      # the exact files and commands
@@ -161,9 +173,11 @@ entry from the config, run `install` again, and its instance is disabled.
 when it's off, says how: add `[boot]` / `systemd=true` to `/etc/wsl.conf` (needs sudo), then
 `wsl.exe --shutdown` from Windows and reopen the distro.
 
-**macOS** gets launchd agents in `~/Library/LaunchAgents/dev.roommates.<name>.plist`
-(`KeepAlive` for daemons, `StartInterval` for timers), loaded with
-`launchctl bootstrap gui/$UID`. Their output goes to `~/.cache/roommates/<name>.log`.
+**macOS** gets launchd agents in `~/Library/LaunchAgents/`, labelled with the service name
+minus its `roommates-` prefix: `dev.roommates.mem-watch.plist`, and one per instance,
+`dev.roommates.pg-mcp.app-dev.plist` (`KeepAlive` for daemons, `StartInterval` for timers),
+loaded with `launchctl bootstrap gui/$UID`. Their output goes to
+`~/.cache/roommates/<label without dev.roommates.>.log`, e.g. `mem-watch.log`.
 
 Re-running `install` only rewrites files that changed, and only restarts units whose file
 changed and that were running.
