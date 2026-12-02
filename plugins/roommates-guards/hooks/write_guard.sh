@@ -4,10 +4,14 @@
 # Decides "is the write guard on?" in plain POSIX sh, before any Python runs, so a machine
 # without a working python3 is only blocked once the user has turned the guard on:
 #   1. ROOMMATES_DISABLE lists write-guard or all  -> exit 0 (off)
-#   2. no config file, or no `write-guard = true` line in it  -> exit 0 (off, the default)
+#   2. no config file, or no line in it that could turn the guard on  -> exit 0 (off, the
+#      default). "Could" is deliberately loose: any non-comment line with `write` (or a \u
+#      escape) and later the word `true`, so every TOML spelling counts: `[hooks]` then
+#      `write-guard = true`, dotted `hooks.write-guard`, quoted keys, an inline table
+#      `hooks = { write-guard = true }`.
 #   3. otherwise run write_guard.py; if it exits non-zero (python3 missing or broken, a crash)
 #      print why on stderr and exit 2, which blocks the command.
-# write_guard.py repeats checks 1 and 2 and makes the real decision from the parsed config.
+# write_guard.py repeats checks 1 and 2, and the rules engine decides from the parsed config.
 # Must stay POSIX sh: it runs under dash, bash 3.2 and friends.
 
 disabled=$(printf '%s' "${ROOMMATES_DISABLE:-}" | tr -d ' \t')
@@ -30,9 +34,9 @@ else
 fi
 [ -e "$cfg" ] || exit 0
 
-# The same line write_guard.py's ENABLED_LINE looks for. grep exits 1 for "no such line"
+# The same lines write_guard.py's ENABLED_LINE looks for. grep exits 1 for "no such line"
 # (guard off); 2 for "can't read the file", which goes on to Python so it can ask.
-enabled='^[[:blank:]]*(hooks\.)?["'"'"']?write-guard["'"'"']?[[:blank:]]*=[[:blank:]]*true([^[:alnum:]_]|$)'
+enabled='^[[:blank:]]*(write|\\[uU]|[^#[:blank:]].*(write|\\[uU])).*true([^[:alnum:]_]|$)'
 grep -qE "$enabled" "$cfg" 2>/dev/null
 [ $? -eq 1 ] && exit 0
 
