@@ -10,6 +10,7 @@ def test_help(env):
     r = env.run("--help")
     assert r.returncode == 0
     assert "Examples:" in r.stdout and "Exit codes:" in r.stdout and "prompt-budget --quiet" in r.stdout
+    assert "C:\\Users\\<name>" in r.stdout  # home-path matches Windows home paths too
 
 
 def test_clean_setup_exits_0(env):
@@ -78,7 +79,7 @@ def test_missing_config_is_fine(env):
 def test_doc_example_matches_the_fixture(env):
     """docs/modules/prompt-lint.md shows the output for the synthetic setup in conftest.
     If this fails after a change to the output, regenerate the block with:
-      uv run --no-project --with pytest python tests/prompt_lint/prompt_lint_cli_test.py"""
+      uv run --no-project --with pytest python tests/prompt_lint/test_prompt_lint_cli.py"""
     proj = env.demo()
     out = _doc_output(env, proj)
     with open(env.DOC, encoding="utf-8") as fh:
