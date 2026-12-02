@@ -7,7 +7,8 @@ import os
 import subprocess
 import sys
 
-import heavy_cmd_guard as g
+import heavy_cmd_guard as entry
+import heavy_guard as g
 import pytest
 import roommates_common as rc
 from memfakes import GB, PLUGIN, Clock, mem, proc, shell_cmd
@@ -68,19 +69,35 @@ def hso(out: dict) -> dict:
 # --- the common path ----------------------------------------------------------------------------
 
 
-class Exploding:
-    def __getattr__(self, name):
-        raise AssertionError(f"the common path touched env.{name}")
-
-
 @pytest.mark.parametrize("command", ["git status", "ls -la", "uv run ruff check .", "cat README.md", "npm install"])
-def test_common_path_reads_nothing(command):
-    assert g.decide(event(command), CFG, Exploding()) is None
+def test_common_path_stops_at_the_entry(command):
+    assert not entry.might_be_heavy(event(command), CFG)
 
 
-@pytest.mark.parametrize("ev", [{}, {"tool_name": "Edit"}, {"tool_name": "Bash", "tool_input": {"command": 7}}, {"tool_name": "Bash"}])
+@pytest.mark.parametrize("command", ["npx jest", "npm run build", "python a.py &", "ls | xargs -P 8 python"])
+def test_entry_passes_candidates(command):
+    assert entry.might_be_heavy(event(command), CFG)
+
+
+def test_entry_checks_user_rules():
+    cfg = {"memory": {"heavy": [{"match": "("}, {"match": 7}, "x", {"match": r"^make\s+e2e"}]}}
+    assert entry.might_be_heavy(event("make e2e"), cfg)
+    assert not entry.might_be_heavy(event("make lint"), cfg)
+
+
+BAD_EVENTS = [
+    {},
+    {"tool_name": "Edit"},
+    {"tool_name": "Bash", "tool_input": {"command": 7}},
+    {"tool_name": "Bash"},
+    {"tool_name": "Bash", "tool_input": "x"},
+]
+
+
+@pytest.mark.parametrize("ev", BAD_EVENTS)
 def test_ignores_other_events(ev):
-    assert g.decide(ev, CFG, Exploding()) is None
+    assert not entry.might_be_heavy(ev, CFG)
+    assert g.decide(ev, CFG, g.Env(memory=None, procs=None)) is None
 
 
 # --- rule 1: worker caps ------------------------------------------------------------------------
@@ -316,7 +333,7 @@ def test_hook_crash_inside_decide_fails_open(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(event("npx jest a"))))
     monkeypatch.setattr(g, "decide", lambda e, c: 1 / 0)
     with pytest.raises(SystemExit) as e:
-        rc.run_hook(g.NAME, g._hook)
+        rc.run_hook(entry.NAME, entry.hook)
     assert e.value.code == 0 and capsys.readouterr().out == ""
     with open(os.path.join(rc.cache_dir(), "hooks.log")) as fh:
         assert "ZeroDivisionError" in fh.read()
