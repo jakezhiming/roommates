@@ -1,0 +1,8 @@
+{
+  "name": "roommates-mem-watch",
+  "description": "Check memory every minute: warn, stop idle sessions, stop the biggest agent job when RAM is nearly gone",
+  "command": ["mem-watch"],
+  "kind": "timer",
+  "interval_seconds": 60,
+  "platforms": ["linux", "wsl", "macos"]
+}

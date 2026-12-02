@@ -1,0 +1,8 @@
+{
+  "name": "roommates-stop-idle-sessions",
+  "description": "Stop Claude Code sessions idle longer than [memory] idle_minutes; the chats stay resumable",
+  "command": ["stop-idle-sessions"],
+  "kind": "timer",
+  "interval_seconds": 1800,
+  "platforms": ["linux", "wsl", "macos"]
+}
