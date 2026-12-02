@@ -1,0 +1,457 @@
+#!/usr/bin/env python3
+"""test-pg: a throwaway Postgres per session, in RAM, for tests and dry-run writes.
+
+  test-pg start [--name N] [--db NAME] [--migrate "CMD"] [--fresh] [--dry-run]
+  test-pg dsn [--name N]
+  test-pg ls [--json]
+  test-pg stop [--name N | --all] [--dry-run]
+
+Each session gets its own container (Docker or Podman) with its data on tmpfs, a memory cap and a
+port from a fixed range on 127.0.0.1. The user and password are postgres/postgres: the server
+only listens on 127.0.0.1 and holds nothing you'd miss.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+LABEL = "roommates.test-pg"
+PREFIX = "roommates-test-pg-"
+DEFAULTS = {
+    "engine": "auto",
+    "image": "postgres:17-alpine",
+    "memory": "1g",
+    "port_min": 55400,
+    "port_max": 55499,
+    "max_age_hours": 12,
+    "db": "test",
+    "ready_timeout_seconds": 60,
+}
+
+EPILOG = """\
+examples:
+  test-pg start                                  # this session's database; last line is DSN=...
+  test-pg start --migrate "npm run migrate"      # or [test_pg] migrate in .roommates.toml
+  export DATABASE_URL=$(test-pg dsn)
+  test-pg start --name billing --db billing_test --fresh
+  test-pg ls
+  test-pg stop
+
+The migration command runs from the project root with DATABASE_URL, PGHOST, PGPORT, PGUSER,
+PGPASSWORD and PGDATABASE set, so the current branch's migrations are what gets applied.
+Containers older than max_age_hours, and those of sessions that have ended, are removed on every
+start. Set ROOMMATES_TEST_PG_ENGINE to a docker-compatible binary to override the engine.
+
+exit codes:
+  0  ok
+  1  error (no engine, container did not become ready, migration failed, not running)
+  2  usage error
+"""
+
+
+def say(msg: str) -> None:
+    sys.stderr.write(f"test-pg: {msg}\n")
+    sys.stderr.flush()
+
+
+def settings(cfg: dict) -> dict:
+    s = dict(DEFAULTS)
+    t = rc.get(cfg, "dev.test_pg", {})
+    if isinstance(t, dict):
+        s.update({k: v for k, v in t.items() if k in DEFAULTS})
+    for k in ("port_min", "port_max", "ready_timeout_seconds"):
+        s[k] = int(s[k])
+    s["max_age_hours"] = float(s["max_age_hours"])
+    if not 0 < s["port_min"] <= s["port_max"] < 65536:
+        rc.die(f"[dev.test_pg] port range {s['port_min']}-{s['port_max']} is not valid")
+    return s
+
+
+def engine_path(setting: str) -> str:
+    """The container engine binary: $ROOMMATES_TEST_PG_ENGINE, else [dev.test_pg] engine
+    (docker, podman, a path, or auto: docker, then podman)."""
+    forced = os.environ.get("ROOMMATES_TEST_PG_ENGINE", "")
+    if forced:
+        return forced
+    if setting not in ("auto", ""):
+        found = rc.which(setting)
+        if not found:
+            rc.die(f"container engine {setting!r} not found on PATH")
+        return found or ""
+    for name in ("docker", "podman"):
+        found = rc.which(name)
+        if found:
+            return found
+    rc.die("neither docker nor podman is installed; test-pg needs one")
+    return ""
+
+
+class Engine:
+    def __init__(self, path: str, dry_run: bool = False):
+        self.path = path
+        self.dry_run = dry_run
+
+    def call(self, *args: str, check: bool = True, mutating: bool = False) -> subprocess.CompletedProcess:
+        """Run the engine. Mutating calls are only printed under --dry-run, and their stderr
+        (pull progress, errors) streams straight through."""
+        argv = [self.path, *args]
+        if mutating and self.dry_run:
+            print("would run: " + shlex.join([os.path.basename(self.path), *args]))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        try:
+            p = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=None if mutating else subprocess.PIPE, text=True, timeout=900, check=False
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            rc.die(f"{os.path.basename(self.path)} {args[0]}: {e}")
+        if check and p.returncode != 0:
+            err = ((p.stderr or "") + (p.stdout or "")).strip().splitlines()
+            rc.die(f"{os.path.basename(self.path)} {args[0]} failed" + (f": {err[-1]}" if err else f" (exit {p.returncode})"))
+        return p
+
+    def containers(self) -> list:
+        """Every test-pg container (any session): [{name, running, labels}]."""
+        names = self.call("ps", "-a", "--filter", f"label={LABEL}", "--format", "{{.Names}}").stdout.split()
+        if not names:
+            return []
+        p = self.call("inspect", *names, check=False)
+        try:
+            data = json.loads(p.stdout or "[]")
+        except ValueError:
+            data = []
+        out = []
+        for c in data:
+            labels = (c.get("Config") or {}).get("Labels") or {}
+            out.append(
+                {
+                    "name": str(c.get("Name", "")).lstrip("/"),
+                    "running": bool((c.get("State") or {}).get("Running")),
+                    "labels": labels,
+                }
+            )
+        return out
+
+
+def container_name(name: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_.-]", "-", name).strip("-.")
+    if not clean:
+        rc.die(f"bad --name {name!r}", 2)
+    return PREFIX + clean
+
+
+def label(c: dict, key: str, default: str = "") -> str:
+    return str(c["labels"].get(f"{LABEL}.{key}", default))
+
+
+def dsn(port: int | str, db: str) -> str:
+    return f"postgresql://postgres:postgres@127.0.0.1:{port}/{db}"
+
+
+def port_free(port: int) -> bool:
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def pick_port(s: dict, used: set) -> int:
+    for p in range(s["port_min"], s["port_max"] + 1):
+        if p not in used and port_free(p):
+            return p
+    rc.die(f"no free port in {s['port_min']}-{s['port_max']} ([dev.test_pg] port_min/port_max)")
+    return 0
+
+
+def project_root(start: str) -> str:
+    """The directory holding .roommates.toml, else the git top level, else `start`."""
+    d = os.path.abspath(start)
+    while True:
+        if os.path.isfile(os.path.join(d, ".roommates.toml")) or os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return os.path.abspath(start)
+        d = parent
+
+
+def reap(eng: Engine, s: dict, leases: rc.Leases, keep: str) -> None:
+    """Remove containers older than max_age_hours and those whose session has ended."""
+    now = time.time()
+    for d in leases.sweep():
+        name = d.get("container") or d["key"]
+        if name != keep and name.startswith(PREFIX):
+            eng.call("rm", "-f", name, check=False, mutating=True)
+            say(f"removed {name} (its session has ended)")
+    for c in eng.containers():
+        try:
+            created = float(label(c, "created", "0"))
+        except ValueError:
+            continue
+        if created and now - created >= s["max_age_hours"] * 3600 and c["name"] != keep:
+            eng.call("rm", "-f", c["name"], check=False, mutating=True)
+            leases.remove(c["name"])
+            say(f"removed {c['name']} (older than {s['max_age_hours']:g} h)")
+
+
+def wait_ready(eng: Engine, name: str, timeout: int) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if eng.call("exec", name, "pg_isready", "-q", "-U", "postgres", "-h", "127.0.0.1", check=False).returncode == 0:
+            return
+        state = eng.call("inspect", "-f", "{{.State.Running}}", name, check=False).stdout.strip()
+        if state == "false":
+            break
+        time.sleep(0.5)
+    logs = eng.call("logs", "--tail", "20", name, check=False)
+    sys.stderr.write((logs.stdout or "") + (logs.stderr or ""))
+    rc.die(f"{name} did not become ready within {timeout}s")
+
+
+def psql(eng: Engine, name: str, sql: str, mutating: bool = False) -> str:
+    return eng.call("exec", name, "psql", "-qtAX", "-U", "postgres", "-c", sql, mutating=mutating).stdout.strip()
+
+
+def ensure_db(eng: Engine, name: str, db: str, fresh: bool) -> None:
+    """Create `db` unless it exists; with `fresh`, drop it first."""
+    if db == "postgres":
+        return
+    if fresh:
+        psql(eng, name, f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)', mutating=True)
+    elif not eng.dry_run and psql(eng, name, f"SELECT 1 FROM pg_database WHERE datname = '{db}'") == "1":
+        return
+    eng.call("exec", name, "createdb", "-U", "postgres", db, mutating=True)
+
+
+def migrate(cmd: str, port: int, db: str, root: str, dry_run: bool) -> None:
+    env = dict(os.environ)
+    env.update(
+        {
+            "DATABASE_URL": dsn(port, db),
+            "PGHOST": "127.0.0.1",
+            "PGPORT": str(port),
+            "PGUSER": "postgres",
+            "PGPASSWORD": "postgres",
+            "PGDATABASE": db,
+        }
+    )
+    if dry_run:
+        print(f"would migrate: {cmd} (in {root})")
+        return
+    say(f"migrating: {cmd} (in {root})")
+    t0 = time.time()
+    p = subprocess.run(cmd, shell=True, cwd=root, env=env, stdout=sys.stderr, stderr=sys.stderr, check=False)
+    if p.returncode != 0:
+        rc.die(f"migration failed with exit code {p.returncode}: {cmd}")
+    say(f"migrated in {time.time() - t0:.1f} s")
+
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------------------------
+
+
+def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
+    s = settings(cfg)
+    root = project_root(os.getcwd())
+    try:
+        proj = rc.load_project_config(os.getcwd())
+    except rc.TomlError as e:
+        rc.die(f"bad .roommates.toml: {e}")
+    db = args.db or str(rc.get(proj, "test_pg.db", s["db"]))
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", db):
+        rc.die(f"bad database name {db!r}: letters, digits and _ only", 2)
+    mig = args.migrate if args.migrate is not None else rc.get(proj, "test_pg.migrate", "")
+    eng = Engine(engine_path(str(s["engine"])), args.dry_run)
+    name = container_name(args.name or rc.session_key())
+    leases = rc.Leases("test-pg")
+
+    with leases.locked():
+        reap(eng, s, leases, keep=name)
+        existing = {c["name"]: c for c in eng.containers()}
+        c = existing.get(name)
+        if c and c["running"]:
+            port = int(label(c, "port"))
+            say(f"{name} already running on port {port}, reusing it")
+        else:
+            if c:
+                eng.call("rm", "-f", name, check=False, mutating=True)
+            used = {int(label(x, "port", "0") or 0) for x in existing.values()}
+            port = pick_port(s, used)
+            say(f"starting {name} ({s['image']}) on 127.0.0.1:{port}")
+            eng.call(
+                "run",
+                "-d",
+                "--name",
+                name,
+                "--label",
+                f"{LABEL}=1",
+                "--label",
+                f"{LABEL}.session={rc.session_id()}",
+                "--label",
+                f"{LABEL}.created={int(time.time())}",
+                "--label",
+                f"{LABEL}.port={port}",
+                "--label",
+                f"{LABEL}.project={root}",
+                "-e",
+                "POSTGRES_PASSWORD=postgres",
+                "-p",
+                f"127.0.0.1:{port}:5432",
+                # Both paths: postgres <= 17 images keep data in .../data, 18+ one level up.
+                "--tmpfs",
+                "/var/lib/postgresql",
+                "--tmpfs",
+                "/var/lib/postgresql/data",
+                "--memory",
+                str(s["memory"]),
+                "--shm-size",
+                "256m",
+                str(s["image"]),
+                "-c",
+                "fsync=off",
+                "-c",
+                "synchronous_commit=off",
+                "-c",
+                "full_page_writes=off",
+                mutating=True,
+            )
+        if not args.dry_run:
+            leases.write(name, {"container": name, "port": port, "db": db}, pid=rc.session_pid(), session=rc.session_id())
+
+    if not args.dry_run:
+        wait_ready(eng, name, s["ready_timeout_seconds"])
+    ensure_db(eng, name, db, args.fresh)
+    if mig:
+        migrate(str(mig), port, db, root, args.dry_run)
+    stop_hint = f"test-pg stop --name {args.name}" if args.name else "test-pg stop"
+    say(f"ready. Stop it with: {stop_hint}")
+    print(f"DSN={dsn(port, db)}")
+    return 0
+
+
+def find(eng: Engine, name: str) -> dict | None:
+    return next((c for c in eng.containers() if c["name"] == name), None)
+
+
+def cmd_dsn(args: argparse.Namespace, cfg: dict) -> int:
+    s = settings(cfg)
+    eng = Engine(engine_path(str(s["engine"])))
+    name = container_name(args.name or rc.session_key())
+    c = find(eng, name)
+    if not c or not c["running"]:
+        rc.die(f"{name} is not running: test-pg start" + (f" --name {args.name}" if args.name else ""))
+    lease = rc.Leases("test-pg").read(name) or {}
+    print(dsn(label(c, "port"), lease.get("db") or s["db"]))
+    return 0
+
+
+def cmd_ls(args: argparse.Namespace, cfg: dict) -> int:
+    s = settings(cfg)
+    eng = Engine(engine_path(str(s["engine"])))
+    leases = rc.Leases("test-pg")
+    now = time.time()
+    rows = []
+    for c in eng.containers():
+        lease = leases.read(c["name"]) or {}
+        try:
+            age = now - float(label(c, "created", "0"))
+        except ValueError:
+            age = 0.0
+        rows.append(
+            {
+                "name": c["name"],
+                "session": rc.session_key(label(c, "session")),
+                "this_session": label(c, "session") == rc.session_id(),
+                "port": int(label(c, "port", "0") or 0),
+                "db": lease.get("db") or "",
+                "running": c["running"],
+                "age_hours": round(age / 3600, 1),
+                "project": label(c, "project"),
+            }
+        )
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    if not rows:
+        print("no test-pg containers")
+        return 0
+    print(f"{'NAME':<34} {'SESSION':<10} {'PORT':<6} {'DB':<12} {'AGE':<6} STATUS")
+    for r in rows:
+        sess = r["session"] + ("*" if r["this_session"] else "")
+        status = "running" if r["running"] else "stopped"
+        print(f"{r['name']:<34} {sess:<10} {r['port']:<6} {r['db'] or '-':<12} {r['age_hours']:<6g} {status}")
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace, cfg: dict) -> int:
+    s = settings(cfg)
+    if args.all and args.name:
+        rc.die("give --name or --all, not both", 2)
+    eng = Engine(engine_path(str(s["engine"])), args.dry_run)
+    leases = rc.Leases("test-pg")
+    if args.all:
+        targets = [c["name"] for c in eng.containers()]
+    else:
+        name = container_name(args.name or rc.session_key())
+        targets = [name] if find(eng, name) else []
+        if not targets:
+            print(f"{name} is not running")
+    for name in targets:
+        eng.call("rm", "-f", name, mutating=True)
+        if not args.dry_run:
+            leases.remove(name)
+            print(f"removed {name}")
+    return 0
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="test-pg", description=__doc__.split("\n\n")[0], epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+    p = sub.add_parser("start", help="start (or reuse) this session's database; prints DSN=... last")
+    p.add_argument("--name", help="a name other than this session's (one container per name)")
+    p.add_argument("--db", help="database to create (default [test_pg] db, else [dev.test_pg] db, else 'test')")
+    p.add_argument("--migrate", metavar="CMD", help='migration command, e.g. "npm run migrate" (default [test_pg] migrate)')
+    p.add_argument("--fresh", action="store_true", help="drop and recreate the database first")
+    p.add_argument("--dry-run", action="store_true", help="print the engine commands, change nothing")
+    p.set_defaults(fn=cmd_start)
+    p = sub.add_parser("dsn", help="print a running database's connection URL")
+    p.add_argument("--name")
+    p.set_defaults(fn=cmd_dsn)
+    p = sub.add_parser("ls", help="every test-pg container, from every session")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("stop", help="remove this session's container (or --name N, or --all)")
+    p.add_argument("--name")
+    p.add_argument("--all", action="store_true", help="every test-pg container, from every session")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_stop)
+    args = ap.parse_args(argv)
+    if not getattr(args, "fn", None):
+        ap.print_help()
+        return 2
+    try:
+        cfg = rc.load_config()
+    except rc.TomlError as e:
+        rc.die(f"bad config {rc.config_path()}: {e}")
+    return args.fn(args, cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
