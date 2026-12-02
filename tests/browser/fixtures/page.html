@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>fixture: form</title>
+<style>
+  body { font: 15px system-ui, sans-serif; margin: 0; padding: 80px 24px 24px; }
+  .row { margin: 12px 0; }
+  #menu { position: relative; display: inline-block; padding: 8px 12px; background: #eee; }
+  #menu .items { display: none; position: absolute; top: 100%; left: 0; background: #fff; border: 1px solid #ccc; padding: 6px; }
+  #menu:hover .items { display: block; }
+  #tall { height: 2000px; background: linear-gradient(#fff, #def); }
+</style>
+</head>
+<body>
+<h1>Fixture form</h1>
+<div class="row"><button id="btn" type="button">Press me</button> <span id="clicks">0</span></div>
+<div class="row"><label>Name <input id="field" autocomplete="off"></label></div>
+<div class="row"><label>Notes <textarea id="notes"></textarea></label></div>
+<div class="row"><label>Size <select id="size"><option value="s">Small</option><option value="m">Medium</option><option value="l">Large</option></select></label></div>
+<div class="row"><label><input id="agree" type="checkbox"> Agree</label></div>
+<div class="row"><div id="menu">Menu<div class="items"><a id="item" href="#item">Item</a></div></div></div>
+<div class="row"><div id="drag" draggable="true" style="display:inline-block;padding:6px;background:#fed">drag me</div>
+  <div id="drop" style="display:inline-block;padding:6px 30px;background:#dfe">drop here</div></div>
+<div id="tall"></div>
+<script>
+  // Count every input event the page's own handlers see (isTrusted only, like a real app would care about).
+  window.seen = { click: 0, mousedown: 0, mousemove: 0, keydown: 0, input: 0, wheel: 0, change: 0, dblclick: 0, mouseenter: 0, drop: 0, contextmenu: 0 };
+  for (const type of Object.keys(window.seen)) {
+    if (type === 'mouseenter') continue;
+    addEventListener(type, (e) => { if (e.isTrusted) window.seen[type]++; }, true);
+  }
+  document.getElementById('menu').addEventListener('mouseenter', (e) => { if (e.isTrusted) window.seen.mouseenter++; });
+  const btn = document.getElementById('btn');
+  btn.addEventListener('click', () => { document.getElementById('clicks').textContent = String(+document.getElementById('clicks').textContent + 1); });
+  const drop = document.getElementById('drop');
+  drop.addEventListener('dragover', (e) => e.preventDefault());
+  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.textContent = 'dropped'; });
+  document.getElementById('drag').addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', 'x'));
+</script>
+</body>
+</html>
