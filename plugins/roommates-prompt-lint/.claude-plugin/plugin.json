@@ -1,0 +1,19 @@
+{
+  "name": "roommates-prompt-lint",
+  "version": "0.1.0",
+  "description": "Measure what every session loads (CLAUDE.md, rules, memory, skill descriptions) against size budgets.",
+  "author": {
+    "name": "Jake Zhi Ming",
+    "url": "https://github.com/jakezhiming"
+  },
+  "homepage": "https://github.com/jakezhiming/roommates",
+  "repository": "https://github.com/jakezhiming/roommates",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "parallel-sessions",
+    "claude-md",
+    "lint",
+    "context"
+  ]
+}

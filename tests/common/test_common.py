@@ -1,0 +1,201 @@
+"""Tests for common/roommates_common.py (the copy every plugin vendors)."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "common"))
+import roommates_common as rc  # noqa: E402
+
+SAMPLE = r"""
+# comment
+[general]
+notify = "none"   # trailing comment
+bin_dir = '~/.local/bin'
+
+[browser]
+cdp_port = 9_222
+action_cursor = true
+ratio = 0.25
+neg = -3
+
+[guards.context]
+first_tokens = 250000
+
+[[guards.write.rules]]
+match = '\bgit\s+push\b'
+decision = "ask"
+reason = "tab\there \"quoted\" é"
+
+[[guards.write.rules]]
+match = "terraform apply"
+decision = "deny"
+
+[dev]
+watch_ports = [
+  3000,  # next
+  5173,
+]
+names = ["a", 'b']
+inline = { a = 1, b = "two" }
+dotted.key = "x"
+"""
+
+
+def test_mini_parser_matches_tomllib():
+    mine = rc._MiniToml(SAMPLE).parse()
+    assert mine["browser"]["cdp_port"] == 9222
+    assert mine["guards"]["write"]["rules"][0]["match"] == r"\bgit\s+push\b"
+    assert mine["guards"]["write"]["rules"][0]["reason"] == 'tab\there "quoted" é'
+    assert mine["dev"]["watch_ports"] == [3000, 5173]
+    assert mine["dev"]["inline"] == {"a": 1, "b": "two"}
+    assert mine["dev"]["dotted"] == {"key": "x"}
+    tomllib = pytest.importorskip("tomllib")
+    assert mine == tomllib.loads(SAMPLE)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ['a = "unterminated', "a = bare", "a = 1\na = 2", 'a = """x"""', "[t\n", "a = [1 2]"],
+)
+def test_mini_parser_rejects(bad):
+    with pytest.raises(rc.TomlError):
+        rc._MiniToml(bad).parse()
+
+
+def test_load_config_missing_file_is_empty(tmp_path, monkeypatch):
+    monkeypatch.setenv("ROOMMATES_CONFIG", str(tmp_path / "nope.toml"))
+    assert rc.load_config() == {}
+
+
+def test_get_and_project_config(tmp_path):
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".roommates.toml").write_text('[test_pg]\nmigrate = "make migrate"\n')
+    sub = tmp_path / "a" / "b"
+    sub.mkdir(parents=True)
+    cfg = rc.load_project_config(str(sub))
+    assert rc.get(cfg, "test_pg.migrate") == "make migrate"
+    assert rc.get(cfg, "test_pg.missing", 7) == 7
+
+
+def test_hook_enabled_switches(monkeypatch):
+    monkeypatch.delenv("ROOMMATES_DISABLE", raising=False)
+    assert rc.hook_enabled("self-match-guard", {})
+    assert not rc.hook_enabled("write-guard", {})  # off by default
+    assert rc.hook_enabled("write-guard", {"hooks": {"write-guard": True}})
+    assert not rc.hook_enabled("self-match-guard", {"hooks": {"self-match-guard": False}})
+    monkeypatch.setenv("ROOMMATES_DISABLE", "x, self-match-guard")
+    assert not rc.hook_enabled("self-match-guard", {})
+    monkeypatch.setenv("ROOMMATES_DISABLE", "all")
+    assert not rc.hook_enabled("context-nudge", {})
+
+
+def test_secrets(tmp_path):
+    p = tmp_path / "s.env"
+    p.write_text("# c\nexport A='x y'\nB=\"z\"\nbad line\nC=plain\n")
+    assert rc.load_secrets(str(p)) == {"A": "x y", "B": "z", "C": "plain"}
+
+
+def test_scaled_gb():
+    assert rc.scaled_gb(2, 0.1, 1.0, 16 * rc.GB) == 2.0
+    assert rc.scaled_gb("auto", 0.1, 1.0, 16 * rc.GB) == 1.6
+    assert rc.scaled_gb(None, 0.01, 1.0, 16 * rc.GB) == 1.0
+
+
+def test_memory_reads_something():
+    m = rc.memory()
+    assert m["total"] > 0 and 0 < m["available"] <= m["total"]
+
+
+def test_proc_start_and_alive():
+    me = os.getpid()
+    tok = rc.proc_start(me)
+    assert tok and rc.pid_alive(me, tok)
+    assert not rc.pid_alive(me, tok + "x")
+    assert rc.proc_start(0) is None
+
+
+def test_leases_sweep_dead_owner(tmp_path):
+    leases = rc.Leases("t", root=str(tmp_path))
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    with leases.locked():
+        leases.write("dead", {"x": 1}, pid=p.pid, session="s1")
+        leases.write("live", {"x": 2}, pid=os.getpid(), session="s2")
+        leases.write("manual", {"x": 3}, pid=0, session="")
+    seen = []
+    dead = leases.sweep(on_dead=lambda d: seen.append(d["key"]))
+    assert [d["key"] for d in dead] == ["dead"] and seen == ["dead"]
+    assert sorted(d["key"] for d in leases.live()) == ["live", "manual"]
+    created = leases.read("live")["created"]
+    leases.write("live", {"x": 4})
+    assert leases.read("live")["created"] == created and leases.read("live")["x"] == 4
+    with pytest.raises(ValueError):
+        leases.path("../escape")
+
+
+def test_session_key(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abcd1234-ffff")
+    assert rc.session_key() == "abcd1234"
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID")
+    assert rc.session_key() == "manual"
+    assert rc.session_key("../../x") == "x"
+
+
+def _run_hook_capture(monkeypatch, capsys, fn, stdin="{}", env=None):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    for k, v in (env or {}).items():
+        monkeypatch.setenv(k, v)
+    with pytest.raises(SystemExit) as e:
+        rc.run_hook("demo-hook", fn)
+    return e.value.code, capsys.readouterr().out
+
+
+def test_run_hook_fails_open(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setenv("ROOMMATES_CONFIG", str(tmp_path / "none.toml"))
+
+    def boom(event, cfg):
+        raise RuntimeError("kaput")
+
+    code, out = _run_hook_capture(monkeypatch, capsys, boom)
+    assert code == 0 and out == ""
+    assert "kaput" in (tmp_path / "roommates" / "hooks.log").read_text()
+
+
+def test_run_hook_bad_config_fails_open(monkeypatch, capsys, tmp_path):
+    bad = tmp_path / "bad.toml"
+    bad.write_text("x = = 1\n")
+    monkeypatch.setenv("ROOMMATES_CONFIG", str(bad))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    code, out = _run_hook_capture(monkeypatch, capsys, lambda e, c: rc.deny("no"))
+    assert code == 0 and out == ""
+
+
+def test_run_hook_deny_and_kill_switch(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("ROOMMATES_CONFIG", str(tmp_path / "none.toml"))
+    code, out = _run_hook_capture(monkeypatch, capsys, lambda e, c: rc.deny("because " + e["tool_name"]), '{"tool_name": "Bash"}')
+    assert code == 0
+    assert json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"] == "because Bash"
+    code, out = _run_hook_capture(monkeypatch, capsys, lambda e, c: rc.deny("x"), env={"ROOMMATES_DISABLE": "demo-hook"})
+    assert out == ""
+
+
+def test_rewrite_keeps_other_fields(capsys):
+    rc.rewrite({"command": "a", "timeout": 5}, {"command": "b"}, "why", "told")
+    o = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert o["updatedInput"] == {"command": "b", "timeout": 5} and o["additionalContext"] == "told"
+
+
+def test_notify_none(monkeypatch):
+    assert rc.notify("t", "b", {"general": {"notify": "none"}}) == "none"
+
+
+def test_vendored_copies_match():
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "sync-common"), "--check"], capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout

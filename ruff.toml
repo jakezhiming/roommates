@@ -1,0 +1,10 @@
+# Lint and format settings for every Python file in the repo (runtime code must run on 3.9).
+target-version = "py39"
+line-length = 140
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP", "SIM", "PLW1510"]
+ignore = ["SIM105", "SIM108"]
+
+[lint.per-file-ignores]
+"tests/**" = ["PLW1510"]

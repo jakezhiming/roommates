@@ -1,0 +1,18 @@
+{
+  "name": "roommates",
+  "version": "0.1.0",
+  "description": "Setup, config and doctor for the roommates plugins. Install this one first.",
+  "author": {
+    "name": "Jake Zhi Ming",
+    "url": "https://github.com/jakezhiming"
+  },
+  "homepage": "https://github.com/jakezhiming/roommates",
+  "repository": "https://github.com/jakezhiming/roommates",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "parallel-sessions",
+    "setup",
+    "config"
+  ]
+}

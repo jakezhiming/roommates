@@ -1,0 +1,19 @@
+{
+  "name": "roommates-dev",
+  "version": "0.1.0",
+  "description": "Dev servers with port ownership, a throwaway Postgres per session, and one shared read-only Postgres MCP per database.",
+  "author": {
+    "name": "Jake Zhi Ming",
+    "url": "https://github.com/jakezhiming"
+  },
+  "homepage": "https://github.com/jakezhiming/roommates",
+  "repository": "https://github.com/jakezhiming/roommates",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "parallel-sessions",
+    "dev-server",
+    "postgres",
+    "ports"
+  ]
+}

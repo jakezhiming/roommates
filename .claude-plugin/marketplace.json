@@ -1,0 +1,89 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "roommates",
+  "owner": {
+    "name": "Jake Zhi Ming",
+    "url": "https://github.com/jakezhiming"
+  },
+  "metadata": {
+    "description": "House rules for running many Claude Code sessions on one machine.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "roommates",
+      "source": "./plugins/roommates",
+      "description": "Setup, config and doctor for the roommates plugins. Install this one first.",
+      "category": "productivity",
+      "tags": [
+        "setup",
+        "config"
+      ]
+    },
+    {
+      "name": "roommates-browser",
+      "source": "./plugins/roommates-browser",
+      "description": "One shared Playwright browser for many Claude Code sessions: a window per session, a view-only lock you can take over, narration and a visible action cursor.",
+      "category": "productivity",
+      "tags": [
+        "playwright",
+        "browser",
+        "mcp"
+      ]
+    },
+    {
+      "name": "roommates-guards",
+      "source": "./plugins/roommates-guards",
+      "description": "Hooks that catch common multi-session mistakes: self-matching pgrep/pkill, read-only helpers on the expensive model, risky writes, and runaway context.",
+      "category": "productivity",
+      "tags": [
+        "hooks",
+        "safety"
+      ]
+    },
+    {
+      "name": "roommates-memory",
+      "source": "./plugins/roommates-memory",
+      "description": "Keep a laptop alive under many sessions: cap jest workers, block process fan-outs, hold heavy commands until RAM frees up, and watch memory.",
+      "category": "productivity",
+      "tags": [
+        "hooks",
+        "memory",
+        "oom"
+      ]
+    },
+    {
+      "name": "roommates-dev",
+      "source": "./plugins/roommates-dev",
+      "description": "Dev servers with port ownership, a throwaway Postgres per session, and one shared read-only Postgres MCP per database.",
+      "category": "productivity",
+      "tags": [
+        "dev-server",
+        "postgres",
+        "ports"
+      ]
+    },
+    {
+      "name": "roommates-sessions",
+      "source": "./plugins/roommates-sessions",
+      "description": "Session continuity: digest and pick up an old session, hand off to a new one, move work between checkout and worktree, sweep finished worktrees.",
+      "category": "productivity",
+      "tags": [
+        "handoff",
+        "worktrees",
+        "sessions"
+      ]
+    },
+    {
+      "name": "roommates-prompt-lint",
+      "source": "./plugins/roommates-prompt-lint",
+      "description": "Measure what every session loads (CLAUDE.md, rules, memory, skill descriptions) against size budgets.",
+      "category": "productivity",
+      "tags": [
+        "claude-md",
+        "lint",
+        "context"
+      ]
+    }
+  ]
+}

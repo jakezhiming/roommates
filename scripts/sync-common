@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""Copy common/roommates_common.py into every plugin's lib/ folder.
+
+  scripts/sync-common          write the copies
+  scripts/sync-common --check  exit 1 if any copy differs (CI runs this)
+
+Each plugin is installed on its own, so each needs its own copy of the shared library.
+"""
+
+import argparse
+import glob
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SRC = os.path.join(ROOT, "common", "roommates_common.py")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--check", action="store_true", help="only report drift, exit 1 if any")
+    args = ap.parse_args()
+    with open(SRC, encoding="utf-8") as fh:
+        src = fh.read()
+    bad = 0
+    for plugin in sorted(glob.glob(os.path.join(ROOT, "plugins", "*", ".claude-plugin"))):
+        dst = os.path.join(os.path.dirname(plugin), "lib", "roommates_common.py")
+        cur = None
+        if os.path.exists(dst):
+            with open(dst, encoding="utf-8") as fh:
+                cur = fh.read()
+        if cur == src:
+            continue
+        rel = os.path.relpath(dst, ROOT)
+        if args.check:
+            print(f"drift: {rel} differs from common/roommates_common.py (run scripts/sync-common)")
+            bad = 1
+        else:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "w", encoding="utf-8") as fh:
+                fh.write(src)
+            print(f"updated {rel}")
+    return bad
+
+
+if __name__ == "__main__":
+    sys.exit(main())

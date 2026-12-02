@@ -97,11 +97,12 @@ chrome = ""                # auto-detect; WSL: Windows Chrome unless set
 profile_dir = ""           # default: a dedicated profile under the data dir
 action_cursor = true
 
-[guards]
-self_match = true
-agent_model = true
-context_nudge = true
-write_guard = false        # opt-in; rules below
+[hooks]                    # every hook's on/off switch, by name
+self-match-guard = true
+agent-model-nudge = true
+context-nudge = true
+heavy-cmd-guard = true
+write-guard = false        # opt-in; rules below
 
 [guards.agent_model]
 cheap_model = "sonnet"
@@ -148,7 +149,7 @@ Per-project settings (a migration command for `test-pg`, dev-server defaults) go
 
 ## Kill switches and failure modes
 
-- Every hook reads `enabled` from config and the env var `ROOMMATES_DISABLE`
+- Every hook reads its switch from `[hooks]` in the config and the env var `ROOMMATES_DISABLE`
   (comma-separated hook names, or `all`).
 - Every hook **fails open**: any exception prints nothing and exits 0, and `hooks.json` appends
   `|| true`. A broken guard must never stop a session.

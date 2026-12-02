@@ -1,0 +1,865 @@
+"""Shared helpers for every roommates plugin.
+
+This file is the one source of truth. `scripts/sync-common` copies it into each plugin's
+`lib/` folder, because Claude Code installs every plugin on its own and plugins cannot import
+from one another. Edit it here, run `scripts/sync-common`, commit both. CI fails on drift.
+
+Stdlib only. Runs on Python 3.9 (the python3 macOS ships), so no `tomllib` (3.11), no `match`.
+
+Import it from a plugin script with:
+
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+    import roommates_common as rc
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Iterator
+from typing import Any, Callable
+
+VERSION = "0.1.0"
+
+# ---------------------------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------------------------
+
+
+def expand(path: str) -> str:
+    """`~` and `$VARS` expanded, made absolute."""
+    return os.path.abspath(os.path.expandvars(os.path.expanduser(path)))
+
+
+def _xdg(var: str, fallback: str) -> str:
+    v = os.environ.get(var, "")
+    return v if os.path.isabs(v) else os.path.expanduser(fallback)
+
+
+def config_dir() -> str:
+    return os.path.join(_xdg("XDG_CONFIG_HOME", "~/.config"), "roommates")
+
+
+def config_path() -> str:
+    """The user config file: $ROOMMATES_CONFIG, else ~/.config/roommates/config.toml."""
+    return expand(os.environ["ROOMMATES_CONFIG"]) if os.environ.get("ROOMMATES_CONFIG") else os.path.join(config_dir(), "config.toml")
+
+
+def secrets_path() -> str:
+    return os.path.join(config_dir(), "secrets.env")
+
+
+def state_dir(*parts: str) -> str:
+    """Leases and other state that must survive a reboot-free day: ~/.local/state/roommates/..."""
+    d = os.path.join(_xdg("XDG_STATE_HOME", "~/.local/state"), "roommates", *parts)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def cache_dir(*parts: str) -> str:
+    """Logs and throwaway files: ~/.cache/roommates/..."""
+    d = os.path.join(_xdg("XDG_CACHE_HOME", "~/.cache"), "roommates", *parts)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def data_dir(*parts: str) -> str:
+    """Installed helpers and the browser profile: ~/.local/share/roommates/..."""
+    d = os.path.join(_xdg("XDG_DATA_HOME", "~/.local/share"), "roommates", *parts)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+# ---------------------------------------------------------------------------------------------
+# TOML (tomllib when present, else a small parser for the subset the config uses)
+# ---------------------------------------------------------------------------------------------
+
+
+class TomlError(ValueError):
+    pass
+
+
+_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+_ESCAPES = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+
+
+class _MiniToml:
+    """Tables, arrays of tables, dotted keys, basic and literal strings, integers, floats,
+    booleans, arrays (may span lines) and inline tables. No multi-line strings or dates."""
+
+    def __init__(self, text: str):
+        self.s = text
+        self.i = 0
+        self.line = 1
+
+    def err(self, msg: str) -> TomlError:
+        return TomlError(f"line {self.line}: {msg}")
+
+    def peek(self) -> str:
+        return self.s[self.i] if self.i < len(self.s) else ""
+
+    def skip_ws(self, newlines: bool = False) -> None:
+        while self.i < len(self.s):
+            c = self.s[self.i]
+            if c in " \t\r":
+                self.i += 1
+            elif c == "\n" and newlines:
+                self.i += 1
+                self.line += 1
+            elif c == "#" and newlines:
+                while self.i < len(self.s) and self.s[self.i] != "\n":
+                    self.i += 1
+            else:
+                break
+
+    def end_of_line(self) -> None:
+        self.skip_ws()
+        if self.peek() == "#":
+            while self.i < len(self.s) and self.s[self.i] != "\n":
+                self.i += 1
+        if self.peek() not in ("", "\n"):
+            raise self.err(f"unexpected {self.peek()!r}")
+
+    def key_part(self) -> str:
+        self.skip_ws()
+        c = self.peek()
+        if c == '"':
+            return self.basic_string()
+        if c == "'":
+            return self.literal_string()
+        m = _BARE_KEY.match(self.s, self.i)
+        if not m:
+            raise self.err("expected a key")
+        self.i = m.end()
+        return m.group(0)
+
+    def key(self) -> list:
+        parts = [self.key_part()]
+        self.skip_ws()
+        while self.peek() == ".":
+            self.i += 1
+            parts.append(self.key_part())
+            self.skip_ws()
+        return parts
+
+    def basic_string(self) -> str:
+        if self.s.startswith('"""', self.i):
+            raise self.err("multi-line strings are not supported; use one line")
+        self.i += 1
+        out = []
+        while True:
+            c = self.peek()
+            if c in ("", "\n"):
+                raise self.err("unterminated string")
+            self.i += 1
+            if c == '"':
+                return "".join(out)
+            if c == "\\":
+                e = self.peek()
+                self.i += 1
+                if e in _ESCAPES:
+                    out.append(_ESCAPES[e])
+                elif e in ("u", "U"):
+                    n = 4 if e == "u" else 8
+                    out.append(chr(int(self.s[self.i : self.i + n], 16)))
+                    self.i += n
+                else:
+                    raise self.err(f"bad escape \\{e}")
+            else:
+                out.append(c)
+
+    def literal_string(self) -> str:
+        if self.s.startswith("'''", self.i):
+            raise self.err("multi-line strings are not supported; use one line")
+        end = self.s.find("'", self.i + 1)
+        nl = self.s.find("\n", self.i + 1)
+        if end < 0 or (0 <= nl < end):
+            raise self.err("unterminated string")
+        v = self.s[self.i + 1 : end]
+        self.i = end + 1
+        return v
+
+    def value(self) -> Any:
+        self.skip_ws()
+        c = self.peek()
+        if c == '"':
+            return self.basic_string()
+        if c == "'":
+            return self.literal_string()
+        if c == "[":
+            return self.array()
+        if c == "{":
+            return self.inline_table()
+        m = re.compile(r"true|false|[+-]?(?:inf|nan)|[0-9A-Za-z_.+-]+").match(self.s, self.i)
+        if not m:
+            raise self.err("expected a value")
+        tok = m.group(0)
+        self.i = m.end()
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        t = tok.replace("_", "")
+        try:
+            if re.fullmatch(r"[+-]?\d+", t):
+                return int(t)
+            if re.fullmatch(r"0x[0-9a-fA-F]+", t):
+                return int(t, 16)
+            return float(t)
+        except ValueError:
+            raise self.err(f"bad value {tok!r} (strings need quotes)") from None
+
+    def array(self) -> list:
+        self.i += 1
+        out = []
+        while True:
+            self.skip_ws(newlines=True)
+            if self.peek() == "]":
+                self.i += 1
+                return out
+            out.append(self.value())
+            self.skip_ws(newlines=True)
+            if self.peek() == ",":
+                self.i += 1
+            elif self.peek() != "]":
+                raise self.err("expected , or ] in array")
+
+    def inline_table(self) -> dict:
+        self.i += 1
+        out: dict = {}
+        self.skip_ws()
+        if self.peek() == "}":
+            self.i += 1
+            return out
+        while True:
+            k = self.key()
+            if self.peek() != "=":
+                raise self.err("expected =")
+            self.i += 1
+            self._set(out, k, self.value())
+            self.skip_ws()
+            if self.peek() == ",":
+                self.i += 1
+            elif self.peek() == "}":
+                self.i += 1
+                return out
+            else:
+                raise self.err("expected , or } in inline table")
+
+    def _set(self, table: dict, key: list, v: Any) -> None:
+        for p in key[:-1]:
+            table = table.setdefault(p, {})
+            if not isinstance(table, dict):
+                raise self.err(f"{p} is not a table")
+        if key[-1] in table:
+            raise self.err(f"duplicate key {'.'.join(key)}")
+        table[key[-1]] = v
+
+    def _descend(self, root: dict, key: list, array: bool) -> dict:
+        t = root
+        for p in key[:-1]:
+            t = t.setdefault(p, {})
+            if isinstance(t, list):
+                t = t[-1]
+        last = key[-1]
+        if array:
+            lst = t.setdefault(last, [])
+            if not isinstance(lst, list):
+                raise self.err(f"{last} is not an array of tables")
+            lst.append({})
+            return lst[-1]
+        nt = t.setdefault(last, {})
+        if not isinstance(nt, dict):
+            raise self.err(f"{last} is not a table")
+        return nt
+
+    def parse(self) -> dict:
+        root: dict = {}
+        cur = root
+        while True:
+            self.skip_ws(newlines=True)
+            c = self.peek()
+            if c == "":
+                return root
+            if c == "[":
+                array = self.s.startswith("[[", self.i)
+                self.i += 2 if array else 1
+                k = self.key()
+                close = "]]" if array else "]"
+                if not self.s.startswith(close, self.i):
+                    raise self.err(f"expected {close}")
+                self.i += len(close)
+                cur = self._descend(root, k, array)
+                self.end_of_line()
+                continue
+            k = self.key()
+            if self.peek() != "=":
+                raise self.err("expected =")
+            self.i += 1
+            self._set(cur, k, self.value())
+            self.end_of_line()
+
+
+def parse_toml(text: str) -> dict:
+    """Parse TOML text: `tomllib` on 3.11+, the subset parser otherwise."""
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        return _MiniToml(text).parse()
+    try:
+        return tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise TomlError(str(e)) from None
+
+
+# ---------------------------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------------------------
+
+_config_cache: dict = {}
+
+
+def load_config(path: str | None = None) -> dict:
+    """The user config as a dict ({} when the file is missing). Raises TomlError on bad TOML;
+    hooks call this inside run_hook, which fails open."""
+    p = path or config_path()
+    try:
+        mtime = os.stat(p).st_mtime
+    except OSError:
+        return {}
+    hit = _config_cache.get(p)
+    if hit and hit[0] == mtime:
+        return hit[1]
+    with open(p, encoding="utf-8") as fh:
+        cfg = parse_toml(fh.read())
+    _config_cache[p] = (mtime, cfg)
+    return cfg
+
+
+def load_project_config(start: str | None = None) -> dict:
+    """`.roommates.toml` from the nearest enclosing git checkout (or `start` and its parents)."""
+    d = os.path.abspath(start or os.getcwd())
+    while True:
+        f = os.path.join(d, ".roommates.toml")
+        if os.path.isfile(f):
+            with open(f, encoding="utf-8") as fh:
+                return parse_toml(fh.read())
+        if os.path.exists(os.path.join(d, ".git")):
+            return {}
+        parent = os.path.dirname(d)
+        if parent == d:
+            return {}
+        d = parent
+
+
+def get(cfg: dict, dotted: str, default: Any = None) -> Any:
+    """get(cfg, "memory.floor_gb", "auto")"""
+    cur: Any = cfg
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return default
+        cur = cur[part]
+    return cur
+
+
+def load_secrets(path: str | None = None) -> dict:
+    """KEY=VALUE lines from secrets.env (quotes stripped, `export ` allowed). Never logged."""
+    out: dict = {}
+    p = path or secrets_path()
+    try:
+        with open(p, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return out
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k.startswith("export "):
+            k = k[7:].strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+            v = v[1:-1]
+        out[k] = v
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# Kill switches
+# ---------------------------------------------------------------------------------------------
+
+# Hooks that are off until the user turns them on.
+OFF_BY_DEFAULT = {"write-guard"}
+
+
+def hook_enabled(name: str, cfg: dict | None = None) -> bool:
+    """False when $ROOMMATES_DISABLE lists the hook (or says `all`), or config sets
+    `[hooks] <name> = false`. Hooks in OFF_BY_DEFAULT need `<name> = true`."""
+    off = {x.strip() for x in os.environ.get("ROOMMATES_DISABLE", "").split(",") if x.strip()}
+    if "all" in off or name in off:
+        return False
+    if cfg is None:
+        try:
+            cfg = load_config()
+        except Exception:
+            cfg = {}
+    v = get(cfg, "hooks", {}).get(name) if isinstance(get(cfg, "hooks"), dict) else None
+    if v is None:
+        return name not in OFF_BY_DEFAULT
+    return bool(v)
+
+
+# ---------------------------------------------------------------------------------------------
+# Platform and memory
+# ---------------------------------------------------------------------------------------------
+
+
+def is_wsl() -> bool:
+    if sys.platform != "linux":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return True
+    try:
+        with open("/proc/version", encoding="utf-8") as fh:
+            return "microsoft" in fh.read().lower()
+    except OSError:
+        return False
+
+
+def platform_name() -> str:
+    """'linux', 'wsl', 'macos' or 'other'."""
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform.startswith("linux"):
+        return "wsl" if is_wsl() else "linux"
+    return "other"
+
+
+def _meminfo() -> dict:
+    out = {}
+    with open("/proc/meminfo", encoding="utf-8") as fh:
+        for line in fh:
+            k, _, rest = line.partition(":")
+            parts = rest.split()
+            if parts:
+                out[k] = int(parts[0]) * 1024
+    return out
+
+
+def _sysctl(name: str) -> int:
+    return int(subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, check=True).stdout.strip())
+
+
+def memory() -> dict:
+    """Bytes: total, available (what can be used without swapping), swap_total, swap_free.
+    Linux and WSL read /proc/meminfo; macOS uses sysctl and vm_stat (free + inactive +
+    purgeable + speculative pages count as available)."""
+    if sys.platform == "darwin":
+        total = _sysctl("hw.memsize")
+        page = _sysctl("hw.pagesize")
+        vm = subprocess.run(["vm_stat"], capture_output=True, text=True, check=True).stdout
+        pages = {}
+        for line in vm.splitlines():
+            m = re.match(r'"?([^:"]+)"?:\s+(\d+)', line)
+            if m:
+                pages[m.group(1).strip()] = int(m.group(2))
+        avail = sum(pages.get(k, 0) for k in ("Pages free", "Pages inactive", "Pages purgeable", "Pages speculative")) * page
+        swap_total = swap_free = 0
+        try:
+            sw = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, check=True).stdout
+            nums = dict(re.findall(r"(total|free) = ([\d.]+)M", sw))
+            swap_total = int(float(nums.get("total", 0)) * 2**20)
+            swap_free = int(float(nums.get("free", 0)) * 2**20)
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            pass
+        return {"total": total, "available": min(avail, total), "swap_total": swap_total, "swap_free": swap_free}
+    mi = _meminfo()
+    return {
+        "total": mi.get("MemTotal", 0),
+        "available": mi.get("MemAvailable", mi.get("MemFree", 0)),
+        "swap_total": mi.get("SwapTotal", 0),
+        "swap_free": mi.get("SwapFree", 0),
+    }
+
+
+GB = 1024**3
+
+
+def gb(n: float) -> str:
+    """Bytes as '3.4 GB'."""
+    return f"{n / GB:.1f} GB"
+
+
+def scaled_gb(value: Any, fraction: float, minimum: float, total_bytes: int | None = None) -> float:
+    """A threshold in GB: `value` when it is a number, else (`"auto"` or missing) `fraction` of
+    total RAM, never under `minimum`."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    total = total_bytes if total_bytes is not None else memory()["total"]
+    return max(minimum, round(total / GB * fraction, 1))
+
+
+# ---------------------------------------------------------------------------------------------
+# Processes and session identity
+# ---------------------------------------------------------------------------------------------
+
+
+def proc_start(pid: int) -> str | None:
+    """An opaque token for when `pid` started, or None if it isn't running. Comparing it with a
+    stored token tells a live process from a new one that reused its pid."""
+    if pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                stat = fh.read()
+            return stat[stat.rindex(")") + 2 :].split()[19]
+        except (OSError, ValueError, IndexError):
+            return None
+    try:
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out or None
+
+
+def pid_alive(pid: int, start: str | None = None) -> bool:
+    """Is `pid` running and (when `start` is given) still the same process?"""
+    now = proc_start(pid)
+    return now is not None and (start is None or start == now)
+
+
+def parent_pid(pid: int) -> int:
+    if sys.platform.startswith("linux"):
+        try:
+            with open(f"/proc/{pid}/stat", encoding="utf-8") as fh:
+                stat = fh.read()
+            return int(stat[stat.rindex(")") + 2 :].split()[1])
+        except (OSError, ValueError, IndexError):
+            return 0
+    try:
+        return int(
+            subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False).stdout.strip()
+            or 0
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return 0
+
+
+def session_id() -> str:
+    """This Claude Code session's id inside the Bash tool, else '' (a plain terminal)."""
+    return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+
+
+def session_pid() -> int:
+    """The pid of the Claude Code process that owns this shell: $CLAUDE_PID when set, else the
+    nearest ancestor whose command line looks like Claude Code, else 0."""
+    v = os.environ.get("CLAUDE_PID", "")
+    if v.isdigit() and pid_alive(int(v)):
+        return int(v)
+    pid = os.getppid()
+    for _ in range(12):
+        if pid <= 1:
+            break
+        if _looks_like_claude(pid):
+            return pid
+        pid = parent_pid(pid)
+    return 0
+
+
+def _looks_like_claude(pid: int) -> bool:
+    try:
+        if sys.platform.startswith("linux"):
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                args = fh.read().split(b"\0")
+            cmd = " ".join(a.decode("utf-8", "replace") for a in args if a)
+        else:
+            cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    first = os.path.basename(cmd.split(" ", 1)[0]) if cmd else ""
+    return first == "claude" or "/claude-code/" in cmd or "@anthropic-ai/claude-code" in cmd
+
+
+def session_key(sid: str | None = None) -> str:
+    """Short, filename-safe key for a session: the first 8 characters of its id, or 'manual'
+    outside Claude Code."""
+    s = sid if sid is not None else session_id()
+    s = re.sub(r"[^A-Za-z0-9_-]", "", s)[:8]
+    return s or "manual"
+
+
+# ---------------------------------------------------------------------------------------------
+# Leases
+# ---------------------------------------------------------------------------------------------
+
+
+class Leases:
+    """Per-session claims on a shared resource, one JSON file per key under
+    ~/.local/state/roommates/<kind>/. A lease is live while its owner process (pid plus start
+    token) runs. Take `with leases.locked():` around read-modify-write sequences.
+
+        leases = Leases("browser")
+        with leases.locked():
+            for dead in leases.sweep():
+                close_window(dead)
+            leases.write(rc.session_key(), {"target": target_id})
+    """
+
+    def __init__(self, kind: str, root: str | None = None):
+        self.dir = os.path.join(root, kind) if root else state_dir(kind)
+        os.makedirs(self.dir, exist_ok=True)
+
+    def path(self, key: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", key) or key.startswith("."):
+            raise ValueError(f"bad lease key {key!r}")
+        return os.path.join(self.dir, key + ".json")
+
+    @contextlib.contextmanager
+    def locked(self) -> Iterator[None]:
+        import fcntl
+
+        with open(os.path.join(self.dir, ".lock"), "a+") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    def read(self, key: str) -> dict | None:
+        try:
+            with open(self.path(key), encoding="utf-8") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, dict) else None
+        except (OSError, ValueError):
+            return None
+
+    def write(self, key: str, data: dict, pid: int | None = None, session: str | None = None) -> dict:
+        """Create or update a lease. Owner fields are filled from this session unless given;
+        `created` is kept from an existing lease."""
+        old = self.read(key) or {}
+        owner = pid if pid is not None else (old.get("pid") or session_pid())
+        d = dict(old)
+        d.update(data)
+        d["key"] = key
+        d["session"] = session if session is not None else (old.get("session") or session_id())
+        d["pid"] = owner
+        d["pid_start"] = proc_start(owner) if owner else None
+        d.setdefault("created", time.time())
+        d["updated"] = time.time()
+        atomic_write(self.path(key), json.dumps(d, indent=1, sort_keys=True))
+        return d
+
+    def remove(self, key: str) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path(key))
+
+    def all(self) -> list:
+        out = []
+        for f in sorted(os.listdir(self.dir)):
+            if f.endswith(".json") and not f.startswith("."):
+                d = self.read(f[:-5])
+                if d is not None:
+                    out.append(d)
+        return out
+
+    @staticmethod
+    def is_live(d: dict) -> bool:
+        """pid 0 means 'no owner process' (made outside Claude Code): live until released."""
+        pid = int(d.get("pid") or 0)
+        return pid == 0 or pid_alive(pid, d.get("pid_start"))
+
+    def live(self) -> list:
+        return [d for d in self.all() if self.is_live(d)]
+
+    def sweep(self, on_dead: Callable[[dict], None] | None = None) -> list:
+        """Remove leases whose owner is gone; call `on_dead(lease)` first for cleanup (its
+        exceptions are swallowed so one bad lease can't block the rest). Returns the dead ones."""
+        dead = [d for d in self.all() if not self.is_live(d)]
+        for d in dead:
+            if on_dead:
+                with contextlib.suppress(Exception):
+                    on_dead(d)
+            self.remove(d["key"])
+        return dead
+
+
+def atomic_write(path: str, text: str, mode: int | None = None) -> None:
+    d = os.path.dirname(path) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+# ---------------------------------------------------------------------------------------------
+# Notifications and logs
+# ---------------------------------------------------------------------------------------------
+
+
+def _ps_quote(s: str) -> str:
+    return "'" + s.replace("'", "''") + "'"
+
+
+def notify(title: str, body: str, cfg: dict | None = None) -> str:
+    """Show a desktop notification. Returns the method used ('notify-send', 'osascript',
+    'wsl-toast') or 'none'. Never raises. `[general] notify` picks the method or turns it off."""
+    try:
+        if cfg is None:
+            cfg = load_config()
+    except Exception:
+        cfg = {}
+    method = str(get(cfg, "general.notify", "auto"))
+    if method == "none":
+        return "none"
+    if method == "auto":
+        p = platform_name()
+        if p == "macos":
+            method = "osascript"
+        elif p == "wsl" and shutil.which("powershell.exe"):
+            method = "wsl-toast"
+        elif shutil.which("notify-send"):
+            method = "notify-send"
+        else:
+            return "none"
+    title, body = title[:120], body[:400]
+    try:
+        if method == "notify-send":
+            subprocess.run(["notify-send", "-a", "roommates", title, body], timeout=10, check=False, capture_output=True)
+        elif method == "osascript":
+            script = f"display notification {json.dumps(body)} with title {json.dumps(title)}"
+            subprocess.run(["osascript", "-e", script], timeout=10, check=False, capture_output=True)
+        elif method == "wsl-toast":
+            ps = (
+                "$M = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime];"
+                "$t = $M::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+                f"$x = $t.GetElementsByTagName('text'); $x.Item(0).AppendChild($t.CreateTextNode({_ps_quote(title)})) > $null;"
+                f"$x.Item(1).AppendChild($t.CreateTextNode({_ps_quote(body)})) > $null;"
+                "$n = [Windows.UI.Notifications.ToastNotification]::new($t);"
+                "$M::CreateToastNotifier('roommates').Show($n)"
+            )
+            subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps], timeout=20, check=False, capture_output=True
+            )
+        else:
+            return "none"
+    except (OSError, subprocess.TimeoutExpired):
+        return "none"
+    return method
+
+
+def log(name: str, msg: str, max_bytes: int = 1_000_000) -> None:
+    """Append a timestamped line to ~/.cache/roommates/<name>.log, keeping one rotated copy."""
+    try:
+        path = os.path.join(cache_dir(), name + ".log")
+        with contextlib.suppress(OSError):
+            if os.path.getsize(path) > max_bytes:
+                os.replace(path, path + ".1")
+        stamp = _dt.datetime.now().astimezone().isoformat(timespec="seconds")
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(f"{stamp} {msg}\n")
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------------------------
+# Hook I/O
+# ---------------------------------------------------------------------------------------------
+
+
+def read_event(stream: Any = None) -> dict:
+    """The hook's JSON event from stdin ({} when empty or not JSON)."""
+    try:
+        d = json.loads((stream or sys.stdin).read() or "{}")
+        return d if isinstance(d, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _emit(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+
+def deny(reason: str, event: str = "PreToolUse") -> None:
+    """Block the tool call. The reason goes to Claude, so say what to do instead."""
+    _emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}})
+
+
+def ask(reason: str, event: str = "PreToolUse") -> None:
+    """Put the call in front of the human. Only the write guard uses this: an ask stalls an
+    unattended session."""
+    _emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "ask", "permissionDecisionReason": reason}})
+
+
+def rewrite(tool_input: dict, new_fields: dict, reason: str, context: str | None = None) -> None:
+    """Allow the call with changed input. `updatedInput` replaces the whole input object, so the
+    unchanged fields are copied over. `context` is told to Claude."""
+    updated = dict(tool_input)
+    updated.update(new_fields)
+    out: dict = {"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": reason, "updatedInput": updated}
+    if context:
+        out["additionalContext"] = context
+    _emit({"hookSpecificOutput": out})
+
+
+def add_context(text: str, event: str = "UserPromptSubmit") -> None:
+    """Add a note to Claude's context (UserPromptSubmit, SessionStart, PreToolUse)."""
+    _emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+
+
+def run_hook(name: str, fn: Callable[[dict, dict], None]) -> None:
+    """Run a hook so that it fails open: kill switch first, then `fn(event, cfg)`. Any
+    exception, including a bad config file, is logged to ~/.cache/roommates/hooks.log and the
+    hook exits 0 with no output, so Claude Code carries on as if it weren't installed."""
+    try:
+        cfg = load_config()
+    except Exception as e:  # a broken config must not break sessions
+        log("hooks", f"{name}: config error, hook skipped: {e}")
+        sys.exit(0)
+    if not hook_enabled(name, cfg):
+        sys.exit(0)
+    try:
+        fn(read_event(), cfg)
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 - fail open on anything
+        log("hooks", f"{name}: {type(e).__name__}: {e}")
+    sys.exit(0)
+
+
+# ---------------------------------------------------------------------------------------------
+# Small CLI helpers
+# ---------------------------------------------------------------------------------------------
+
+
+def die(msg: str, code: int = 1) -> None:
+    sys.stderr.write(f"{os.path.basename(sys.argv[0])}: {msg}\n")
+    sys.exit(code)
+
+
+def which(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def describe_platform() -> str:
+    return f"{platform_name()} ({platform.system()} {platform.release()}, Python {platform.python_version()})"
