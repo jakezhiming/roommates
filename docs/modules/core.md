@@ -49,7 +49,8 @@ project (prompt-lint's budget) measure that project. A `doctor.py` that hangs is
 Then the checks only the core can make:
 
 - **config**: the file parses, and every key in it is one some installed plugin reads. A key
-  nobody reads is usually a typo (`[browsr]`) or left over from a plugin you removed.
+  nobody reads is usually a typo (`[browsr]`). Keys for a roommates plugin that isn't installed
+  (left over, or not installed yet) get one summary line, not a warning each.
 - **shims**: every roommates shim in `bin_dir` resolves to a live install.
 - **services**: each installed service is enabled and running (a timer: scheduled), and runs a
   shim that exists.
@@ -98,7 +99,19 @@ next to it if there is none. Database URLs go in `secrets.env`, never in the con
 `validate` parses the file with the same small parser the plugins use on Python 3.9, so a file
 that only Python 3.11's `tomllib` can read (a multi-line string, say) is an error, not a surprise
 on a Mac. It checks the type of every key a plugin documents (`limit = "four"` where the default
-is `4`), and warns about keys no installed plugin reads.
+is `4`), and warns about keys no installed plugin reads. A key that belongs to a roommates
+plugin you haven't installed isn't a typo, so those are summed up in one line instead of a
+warning each:
+
+```
+$ roommates config validate
+note not checked, [browser]: roommates-browser not installed; [dev], [test_pg]: roommates-dev not installed
+warn memory.floor_gbb: no installed plugin reads it (a typo, or a plugin that isn't installed)
+~/.config/roommates/config.toml: valid, 1 warning(s)
+```
+
+With only the core installed it says so once, and in a repo checkout suggests `--from-checkout`
+to check the file against the checkout's plugins.
 
 ## link
 

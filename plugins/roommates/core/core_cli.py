@@ -245,7 +245,9 @@ def _validate(path: str, sch) -> int:
             text = fh.read()
     except OSError as e:
         rc.die(f"can't read {cp.contract(path)}: {e.strerror or e}")
-    errors, warnings, _ = core_config.validate_text(text, sch)
+    errors, warnings, _, notes = core_config.validate_text(text, sch)
+    for n in notes:
+        print(f"note {n}")
     for w in warnings:
         print(f"warn {w}")
     for e in errors:
