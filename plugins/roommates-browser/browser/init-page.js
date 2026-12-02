@@ -216,6 +216,14 @@ class PageState {
     await this.push(true);
   }
 
+  forget() {
+    if (this.closed) return;
+    this.closed = true;
+    for (const k of ['pass', 'hide']) clearInterval(this.renew[k]);
+    pages.delete(this.page);
+    this.session?.detach().catch(() => {});
+  }
+
   async refreshWindow(force) {
     if (!this.session || (!force && Date.now() - this.windowAt < WINDOW_TTL_MS)) return;
     this.windowAt = Date.now();
@@ -457,6 +465,7 @@ async function wrapElementHandle(page) {
 // ---------------------------------------------------------------------------------------------
 
 const contexts = new WeakSet();
+const browsers = new WeakSet();
 
 async function initPage({ page }) {
   try {
@@ -473,15 +482,15 @@ async function initPage({ page }) {
     refreshBrowserId();
     const ps = new PageState(page);
     pages.set(page, ps);
-    const forget = () => {
-      if (ps.closed) return;
-      ps.closed = true;
-      for (const k of ['pass', 'hide']) clearInterval(ps.renew[k]);
-      pages.delete(page);
-      ps.session?.detach().catch(() => {});
-    };
-    page.once('close', forget);
-    context.browser()?.once('disconnected', forget);
+    page.once('close', () => ps.forget());
+    // One listener per connection, not per page: forget every page it had when it drops.
+    const browser = context.browser();
+    if (browser && !browsers.has(browser)) {
+      browsers.add(browser);
+      browser.once('disconnected', () => {
+        for (const other of [...pages.values()]) if (other.page.context().browser() === browser) other.forget();
+      });
+    }
     startLoop();
     // Don't hold up the MCP's tab setup on a busy page: the rest happens in the background.
     wrapElementHandle(page);
