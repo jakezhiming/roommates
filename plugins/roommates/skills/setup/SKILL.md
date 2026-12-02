@@ -32,7 +32,7 @@ sessions, prompt-lint), and ask whether to carry on with just the core.
 ## 2. Dependencies
 
 List every `fail` and `warn` check from step 1, grouped by plugin, each with its fix in one line
-(for example "Node 18+ is missing: install it from nodejs.org or with your package manager";
+(for example "Node 22+ is missing: install it from nodejs.org or with your package manager";
 "Docker isn't running: start Docker Desktop"). Don't run installers. If a `fail` blocks a later
 step (no `python3` on PATH breaks the shims), say so.
 
