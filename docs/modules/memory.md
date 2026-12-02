@@ -267,7 +267,7 @@ error goes to `~/.cache/roommates/hooks.log`.
 
 On the bench machine (`bench/memory/results.md`, 300 runs each), the hook's check for a command
 that can't be heavy takes about 1 µs, and the heavy path with plenty of memory about 2 ms (most
-of it reading the process table). As a process, a common-path hook call takes about 24 ms, nearly
+of it reading the process table). As a process, a common-path hook call takes about 25 ms, nearly
 all of it Python starting and importing the shared library.
 
 ## What is untested
