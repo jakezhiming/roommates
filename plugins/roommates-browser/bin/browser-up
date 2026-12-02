@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""browser-up: start the dedicated Chrome every session shares, or check it.
+
+  browser-up [start]        start Chrome with its own profile and the CDP port open; does nothing
+                            when the port already answers (and warns if that Chrome is missing the
+                            flags that keep background windows rendering)
+  browser-up status         is it up, which version, which flags
+
+Options:
+  --headless     start it headless (CI, tests)
+  --wait N       seconds to wait for the CDP port after starting (default 20)
+  --print        print the command that would start Chrome, and exit
+  --dry-run      say what would happen, start nothing
+
+Config ([browser] in ~/.config/roommates/config.toml): chrome, profile_dir, cdp_port, cdp_host,
+wsl_use_linux_chrome, chrome_args. Under WSL2 it starts Windows Chrome through powershell.exe
+with a Windows-side profile, unless wsl_use_linux_chrome = true.
+
+Examples:
+  browser-up
+  browser-up status
+  browser-up --print
+  browser-up --headless --wait 30
+
+Exit codes: 0 up (already, or started); 1 down or failed to start; 2 bad usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [os.path.join(HERE, "..", "lib"), os.path.join(HERE, "..", "browser")]
+import browserlib as bl  # noqa: E402
+import roommates_common as rc  # noqa: E402
+
+LINUX_NAMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+MAC_PATHS = [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "~/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+]
+WIN_PATHS = [
+    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+]
+WIN_PROFILE = r"$env:LOCALAPPDATA\roommates\chrome-profile"
+
+
+def windows_side(s: dict, plat: str) -> bool:
+    return plat == "wsl" and not s["wsl_use_linux_chrome"]
+
+
+def win_to_wsl(path: str) -> str:
+    """C:\\x\\y -> /mnt/c/x/y (enough to test whether a Windows path exists)."""
+    if len(path) > 2 and path[1] == ":":
+        return "/mnt/" + path[0].lower() + path[2:].replace("\\", "/")
+    return path
+
+
+def find_chrome(s: dict, plat: str) -> str | None:
+    if s["chrome"]:
+        return s["chrome"] if windows_side(s, plat) else rc.expand(s["chrome"])
+    if windows_side(s, plat):
+        for p in WIN_PATHS:
+            if os.path.exists(win_to_wsl(p)):
+                return p
+        return None
+    if plat == "macos":
+        for p in MAC_PATHS:
+            if os.path.exists(os.path.expanduser(p)):
+                return os.path.expanduser(p)
+        return None
+    for name in LINUX_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def profile_dir(s: dict, plat: str) -> str:
+    if s["profile_dir"]:
+        return s["profile_dir"] if windows_side(s, plat) else rc.expand(s["profile_dir"])
+    return WIN_PROFILE if windows_side(s, plat) else rc.data_dir("chrome-profile")
+
+
+def chrome_args(s: dict, plat: str, headless: bool) -> list:
+    args = [f"--remote-debugging-port={s['cdp_port']}", f"--user-data-dir={profile_dir(s, plat)}"]
+    args += bl.RENDER_FLAGS + bl.QUIET_FLAGS
+    if headless:
+        args.append("--headless=new")
+    return args + list(s["chrome_args"])
+
+
+def ps_quote(arg: str) -> str:
+    # Double quotes so $env:LOCALAPPDATA expands; backtick-escape what PowerShell would read.
+    return '"' + arg.replace("`", "``").replace('"', '`"') + '"'
+
+
+def start_command(s: dict, plat: str, chrome: str, headless: bool) -> list:
+    """The argv that starts Chrome (powershell.exe Start-Process for Windows Chrome under WSL)."""
+    args = chrome_args(s, plat, headless)
+    if windows_side(s, plat):
+        script = "Start-Process -FilePath " + ps_quote(chrome) + " -ArgumentList @(" + ",".join(ps_quote(a) for a in args) + ")"
+        return ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+    return [chrome, *args]
+
+
+def running_cmdline(s: dict, plat: str) -> str | None:
+    """The command line of the Chrome serving our CDP port, when it can be found."""
+    needle = f"--remote-debugging-port={s['cdp_port']}"
+    try:
+        if windows_side(s, plat):
+            script = (
+                "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                f"Where-Object {{ $_.CommandLine -like '*{needle}*' -and $_.CommandLine -notlike '*--type=*' }} | "
+                "Select-Object -First 1 -ExpandProperty CommandLine"
+            )
+            out = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            ).stdout
+            return out.strip() or None
+        out = subprocess.run(["ps", "-axo", "args="], capture_output=True, text=True, timeout=10, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    for line in out.splitlines():
+        if needle in line and "--type=" not in line:
+            return line.strip()
+    return None
+
+
+def missing_flags(cmdline: str) -> list:
+    out = []
+    for f in bl.RENDER_FLAGS:
+        token = f.split("=", 1)[1] if f.startswith("--disable-features=") else f
+        if token not in cmdline:
+            out.append(f)
+    return out
+
+
+def check_flags(s: dict, plat: str) -> None:
+    cmd = running_cmdline(s, plat)
+    if cmd is None:
+        print("flags: couldn't find the Chrome process to check its flags", file=sys.stderr)
+        return
+    missing = missing_flags(cmd)
+    if missing:
+        print(
+            "warning: this Chrome was started without " + " ".join(missing) + ". Covered or background windows will "
+            "freeze (rAF stops, key presses get dropped). Quit Chrome (close all its windows), then run browser-up again.",
+            file=sys.stderr,
+        )
+
+
+def cmd_status(s: dict, plat: str) -> int:
+    ver = bl.cdp_version(s)
+    if not ver:
+        print(f"down: nothing answers on {bl.cdp_url(s)} (browser-up starts it)")
+        return 1
+    print(f"up: {ver.get('Browser', 'Chrome')} on {bl.cdp_url(s)}")
+    cmd = running_cmdline(s, plat)
+    if cmd is not None:
+        missing = missing_flags(cmd)
+        print("flags: ok" if not missing else "flags: missing " + " ".join(missing) + " (restart it with browser-up)")
+    return 0
+
+
+def cmd_start(a, s: dict, plat: str) -> int:
+    chrome = find_chrome(s, plat)
+    if a.print_cmd:
+        if not chrome:
+            rc.die("no Chrome or Chromium found; set [browser] chrome")
+        print(shlex.join(start_command(s, plat, chrome, a.headless)))
+        return 0
+    ver = bl.cdp_version(s)
+    if ver:
+        print(f"up: {ver.get('Browser', 'Chrome')} already answers on {bl.cdp_url(s)}")
+        check_flags(s, plat)
+        return 0
+    if not chrome:
+        rc.die("no Chrome or Chromium found; install one or set [browser] chrome")
+    argv = start_command(s, plat, chrome, a.headless)
+    if a.dry_run:
+        print("would run: " + shlex.join(argv))
+        return 0
+    if not windows_side(s, plat):
+        os.makedirs(profile_dir(s, plat), exist_ok=True)
+    log_path = os.path.join(rc.cache_dir("browser"), "chrome.log")
+    with open(log_path, "ab") as log:
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    deadline = time.time() + a.wait
+    while time.time() < deadline:
+        ver = bl.cdp_version(s, timeout=1)
+        if ver:
+            pid = f" (pid {proc.pid})" if not windows_side(s, plat) else ""
+            print(f"up: started {ver.get('Browser', 'Chrome')} on {bl.cdp_url(s)}{pid}, profile {profile_dir(s, plat)}")
+            return 0
+        code = proc.poll()
+        if code not in (None, 0) and not windows_side(s, plat):
+            rc.die(f"Chrome exited with code {code} before opening {bl.cdp_url(s)}; see {log_path}")
+        time.sleep(0.25)
+    hint = (
+        " A Chrome already running with this profile but without the debugging port swallows the start: quit it and retry."
+        if not windows_side(s, plat)
+        else " Under WSL2, Windows' localhost is only reachable with mirrored networking (see docs/modules/browser.md)."
+    )
+    rc.die(f"Chrome didn't answer on {bl.cdp_url(s)} within {a.wait:g} s.{hint} Log: {log_path}")
+    return 1
+
+
+def main(argv: list | None = None) -> int:
+    p = argparse.ArgumentParser(prog="browser-up", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("command", nargs="?", default="start", choices=["start", "status"])
+    p.add_argument("--headless", action="store_true")
+    p.add_argument("--wait", type=float, default=20.0)
+    p.add_argument("--print", dest="print_cmd", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
+    a = p.parse_args(argv)
+    try:
+        s = bl.settings()
+    except (bl.ConfigError, rc.TomlError) as e:
+        rc.die(f"config: {e}")
+    plat = bl.platform_name()
+    return cmd_status(s, plat) if a.command == "status" else cmd_start(a, s, plat)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
