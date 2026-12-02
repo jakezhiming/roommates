@@ -1,0 +1,36 @@
+# earlyoom settings for a machine that runs many Claude Code sessions (Linux and WSL2 only).
+#
+# Install by hand, it needs root:
+#   sudo apt install earlyoom                     # Debian/Ubuntu; other distros: their package
+#   sudo cp earlyoom.conf.example /etc/default/earlyoom
+#   sudo mkdir -p /etc/systemd/system/earlyoom.service.d
+#   sudo cp earlyoom-caps.conf /etc/systemd/system/earlyoom.service.d/caps.conf
+#   sudo systemctl daemon-reload && sudo systemctl enable --now earlyoom
+#   journalctl -u earlyoom -n 20                  # check it started with these flags
+#
+# Why: the kernel's OOM killer waits until swap is full and the machine has been thrashing for a
+# while, then picks by its own score, which can be a small server you care about rather than the
+# test run that caused it. earlyoom acts earlier, on RAM, and lets you say who goes first.
+# mem-watch (roommates-memory) acts before this, at kill_gb RAM available, on agent jobs only;
+# earlyoom is the backstop for everything else.
+#
+# Flags:
+#   -r 0          no periodic memory report in the log (only kills are logged)
+#   -m 5          SIGTERM the chosen process when RAM available <= 5% of total; SIGKILL at half that
+#   -s 100,100    the swap condition is always true, so RAM alone decides. With a lower value
+#                 (the default is 10) earlyoom waits for swap to run out too, and a machine with
+#                 free swap but no free RAM can freeze before it acts.
+#   -p            raise earlyoom's own priority so it still runs while the machine thrashes
+#                 (needs CAP_SYS_NICE: see earlyoom-caps.conf)
+#   --prefer      regex on the process name (comm, at most 15 characters): these get a higher
+#                 score. Test runners, type checkers and the Node processes they start.
+#   --avoid       regex on the process name: these get a lower score. The system, remote
+#                 access, containers, databases, terminal multiplexers, shells, and `claude`
+#                 (killing a Claude Code process ends that session's running work).
+#                 Python is avoided as a whole because earlyoom matches names only: a small
+#                 Python language server or MCP server can outscore a big Python job. mem-watch
+#                 handles Python jobs by their full command line instead.
+#
+# Edit the regexes for your machine: `ps -eo comm= | sort | uniq -c | sort -rn | head -40` shows
+# the names your processes really have.
+EARLYOOM_ARGS="-r 0 -m 5 -s 100,100 -p --prefer '^(node|MainThread|jest.*|vitest.*|tsserver.*|tsc|tsgo|esbuild|webpack|next-server.*|pytest|mypy|cargo|rustc|go)$' --avoid '^(init|systemd|systemd-.*|sshd|dbus-daemon|dbus-broker|dockerd|containerd.*|postgres|mysqld|mariadbd|redis-server|mongod|tmux.*|screen|bash|zsh|fish|sh|claude|python|python3)$'"
