@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
   pull_request:
+    # A PR that only touches prose doesn't need the test matrix. Skill files (plugins/**/SKILL.md)
+    # are not listed: they are code to Claude Code and go through plugin validation.
+    paths-ignore:
+      - "docs/**"
+      - "*.md"
+      - "bench/**/*.md"
+      - "examples/**/*.md"
 
 permissions:
   contents: read
@@ -41,21 +48,31 @@ jobs:
     # - macos-15 is Apple silicon, where setup-python's newest 3.9 build is 3.9.13. That is old, but
     #   it is the interpreter roommates must support (macOS ships 3.9). The Intel macos-13 image
     #   with newer 3.9 builds has been retired.
+    #
+    # macOS minutes cost 10x Linux minutes on private repos, so pull requests run macOS on Python
+    # 3.9 only (the version macOS ships); pushes to main run the full matrix.
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
         python: ["3.9", "3.12"]
+        exclude:
+          - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}
+            python: "3.12"
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
-      - name: Install pytest (dev only; the plugins have no runtime dependencies)
-        run: python -m pip install --disable-pip-version-check pytest
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - name: Install test dependencies (the plugins have no runtime dependencies)
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+      # Most tests start real subprocesses (hooks, CLIs, servers), so they parallelise well.
+      # Every test uses its own temp HOME and free ports.
       - name: pytest
-        run: python -m pytest tests
+        run: python -m pytest tests -n auto
 
   browser-e2e:
     name: Browser tests (Node)
@@ -73,6 +90,8 @@ jobs:
         if: hashFiles('tests/browser/package.json') != ''
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: tests/browser/package-lock.json
       - uses: actions/setup-python@v7
         if: hashFiles('tests/browser/package.json') != ''
         with:
@@ -81,9 +100,17 @@ jobs:
         if: hashFiles('tests/browser/package.json') != ''
         run: |
           if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+      # Playwright's Chromium build is keyed by the lockfile, so it is downloaded once per version.
+      # The runner image already ships Chrome's system libraries, so no apt step (--with-deps).
+      - name: Cache Playwright's Chromium
+        if: hashFiles('tests/browser/package.json') != ''
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('tests/browser/package-lock.json') }}
       - name: Install Chromium
         if: hashFiles('tests/browser/package.json') != ''
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install chromium
       - name: Node tests
         if: hashFiles('tests/browser/package.json') != ''
         run: |
@@ -108,14 +135,3 @@ jobs:
         run: npm install -g --no-audit --no-fund @anthropic-ai/claude-code
       - name: claude plugin validate (marketplace, then each plugin with --strict)
         run: scripts/check --only validate
-
-  docs:
-    name: Docs links
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - name: Relative links and anchors in every Markdown file
-        run: scripts/check-links

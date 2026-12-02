@@ -132,10 +132,11 @@ def step_shellcheck(args) -> Result:
 
 def step_pytest(args) -> Result:
     if tool("uv"):
-        cmd = ["uv", "run", "--no-project", "--with", "pytest"]
+        # Same pinned test dependencies as CI; 4 workers (most tests start subprocesses).
+        cmd = ["uv", "run", "--no-project", "--with-requirements", os.path.join(ROOT, "requirements-dev.txt")]
         if args.python:
             cmd += ["--python", args.python]
-        cmd += ["python", "-m", "pytest", "tests"]
+        cmd += ["python", "-m", "pytest", "tests", "-n", "4"]
     elif args.python:
         return "skip", "--python needs uv"
     elif subprocess.run([sys.executable, "-c", "import pytest"], capture_output=True, check=False).returncode == 0:
