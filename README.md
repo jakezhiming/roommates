@@ -176,7 +176,7 @@ CDP access for the per-session windows and the lock. The longer version is in
 | container-use | a container and branch per agent | Isolates by replacing the host. roommates is for agents on the real host, sharing a browser you can watch. |
 | Playwright MCP (`@playwright/mcp`) | browser automation over MCP, HTTP transport, CDP attach | The base roommates-browser builds on. It adds a window per session, leases, the lock, narration and the cursor. |
 | portless | stable named `.localhost` URLs for dev servers | Closest to `dev-server`, which adds ownership: who started what, refusal naming the owner, stop by worktree. Use together. |
-| agent-throttle | a machine-wide test semaphore and a worker-cap hook | Overlaps with the memory module only. |
+| [agent-throttle](https://github.com/lucasrosati/agent-throttle) | a machine-wide test semaphore and a worker-cap hook | Overlaps with the memory module only. |
 
 ## What's tested where
 
@@ -189,9 +189,9 @@ the Markdown link check. The author's machine is Linux under WSL2.
 |---|---|---|---|---|
 | core | all tests | all tests; launchd against a fake `launchctl` | tests; `services install --dry-run` | a real systemd or launchd install |
 | browser | Python tests; Node e2e in headless Chromium | Python tests | all tests and benchmarks, headless Chromium | macOS Chrome, Windows Chrome from WSL2, WSLg, a headed Chrome, a real mouse, the service |
-| guards | all tests | all tests, plus the real BSD `pgrep` check | tests; my own live sessions | the older `Task` tool name |
+| guards | all tests | all tests, plus the real BSD `pgrep` check | all tests | the older `Task` tool name |
 | memory | all tests, fake process tables | all tests; memory never read on a real Mac | tests; hook fed real events, `mem-watch --status` and `--dry-run`, `stop-idle-sessions --dry-run` | the stop and kill paths for real; the hook as an installed plugin in a live session |
-| dev | all tests; the Docker test skips without Docker | all tests | tests; Docker integration: a real `test-pg` container and `postgres-mcp` over HTTP | Podman, the macOS `lsof` path, the services |
+| dev | all tests, including the real-Docker `test-pg` and `pg-mcp` tests | all tests | tests; Docker integration: a real `test-pg` container and `postgres-mcp` over HTTP | Podman, the macOS `lsof` path, the services |
 | sessions | all tests | all tests | everything, by hand too | macOS `ps`/`lsof`/`pbcopy`, a real Windows clipboard |
 | prompt-lint | all tests | all tests | all tests | the macOS managed-policy path |
 
