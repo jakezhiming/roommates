@@ -119,7 +119,7 @@ def clean(text: str, limit: int) -> str:
 
 
 def marker_for(title: str, key: str) -> str:
-    return f"roommates: {key}" if title in ("", key) else f"roommates: {title} [{key}]"
+    return f"roommates: {label(title, key)}"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -148,16 +148,19 @@ def close_lease_window(s: dict, lease: dict, browser_id: str | None = None) -> s
     return f"closed the window ({r.get('closed', 0)} tab(s))" if r.get("closed") else "window already closed"
 
 
+def label(title: str, key: str) -> str:
+    return key if title in ("", key) else f"{title} [{key}]"
+
+
 def describe(lease: dict, me: str = "") -> str:
     since = lease.get("since") or lease.get("created") or 0
     hhmm = dt.datetime.fromtimestamp(float(since)).strftime("%H:%M") if since else "?"
-    title = lease.get("title") or lease.get("key")
     state = lease.get("state", "locked")
     if state == "unlocked":
         state = "unlocked (human has it)" if lease.get("state_by") == "human" else "unlocked"
     step = f", step: {lease['say']}" if lease.get("say") else ""
     mine = " (this session)" if lease.get("key") == me else ""
-    return f"{title} [{lease.get('key')}] {state} since {hhmm}{step}{mine}"
+    return f"{label(lease.get('title') or '', str(lease.get('key')))} {state} since {hhmm}{step}{mine}"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -219,7 +222,7 @@ def cmd_lock(a, s, leases: rc.Leases, key: str, sid: str) -> int:
             cdp(s, "retitle", "--target", data["target"], "--title", marker, "--ms", str(RETITLE_MS), timeout=8)
         except (CdpDown, CdpError):
             pass
-    print(f"locked: {'opened a new window' if fresh else 'your window'} for {title} [{key}].")
+    print(f"locked: {'opened a new window' if fresh else 'your window'} for {label(title, key)}.")
     print(
         f"Before any other browser call: browser_tabs list, then browser_tabs select the tab titled {marker!r}"
         + ("" if fresh else f" (titled that for the next {RETITLE_MS // 1000} s)")

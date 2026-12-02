@@ -197,6 +197,7 @@ class PageState {
     this.inflight = false;
     this.depth = { pass: 0, hide: 0 };
     this.renew = { pass: null, hide: null };
+    this.sent = { pass: false, hide: false };
     this.closed = false;
     this.ready = this.setup().catch((e) => debug('setup failed:', e.message));
   }
@@ -301,14 +302,20 @@ class PageState {
   // so nested calls (Locator.click -> Frame.click) cost one round trip; renewed while the call
   // runs; expires by itself in HOLD_MS if this process dies mid-call.
   async acquire(kind) {
+    // Only a locked page has a shield to lift; anything drawn (locked or unlocked) hides for
+    // screenshots. Other pages skip the round trip.
+    const needed = () => (kind === 'pass' ? this.state === 'locked' : this.state !== 'off');
     this.depth[kind]++;
     if (this.depth[kind] === 1) {
       await withTimeout(this.ready, EVAL_TIMEOUT_MS);
       const expr = `window.__roommates && window.__roommates.hold(${JSON.stringify(this.holder)}, ${JSON.stringify(kind)}, ${HOLD_MS})`;
-      // Pages that aren't leased have no shield: skip the round trip.
-      if (this.state !== 'off') await this.evaluate(expr).catch(() => {});
+      this.sent[kind] = needed();
+      if (this.sent[kind]) await this.evaluate(expr).catch(() => {});
       this.renew[kind] = setInterval(() => {
-        if (this.state !== 'off') this.evaluate(expr).catch(() => {});
+        if (needed()) {
+          this.sent[kind] = true;
+          this.evaluate(expr).catch(() => {});
+        }
       }, HOLD_MS / 3);
       this.renew[kind].unref?.();
     }
@@ -318,7 +325,8 @@ class PageState {
       released = true;
       if (--this.depth[kind] > 0) return;
       clearInterval(this.renew[kind]);
-      if (this.state !== 'off') {
+      if (this.sent[kind]) {
+        this.sent[kind] = false;
         this.evaluate(`window.__roommates && window.__roommates.hold(${JSON.stringify(this.holder)}, ${JSON.stringify(kind)}, 0)`).catch(() => {});
       }
     };
