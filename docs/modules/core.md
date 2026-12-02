@@ -1,0 +1,192 @@
+# Core (`roommates`)
+
+The core plugin holds the parts every other roommates plugin leans on: one `roommates` command
+and the `/roommates:setup` skill. It has no hooks, so installing it changes nothing about how a
+session behaves.
+
+| Command | What it does |
+|---|---|
+| `roommates doctor` | runs every installed roommates plugin's checks, plus the ones that look across plugins |
+| `roommates config` | writes the commented config file, shows what is in effect, validates it |
+| `roommates link` | puts a stable shim for every roommates CLI in `~/.local/bin` |
+| `roommates services` | installs the plugins' background jobs as systemd user units or launchd agents |
+| `roommates version` | prints the version |
+
+Every command has `--help` with examples, and everything that writes has `--dry-run`.
+
+## Install and set up
+
+```
+/plugin marketplace add jakezhiming/roommates
+/plugin install roommates@roommates
+/roommates:setup
+```
+
+`/roommates:setup` walks through the rest and asks before each step: it checks what's installed
+and what's missing, writes the config, links the CLIs and installs the services you pick. You can
+do the same by hand with the commands below. Inside a session the plugin's `bin/` is on PATH, so
+`roommates` just works there; outside one, run `roommates link` first or call
+`python3 <plugin dir>/bin/roommates`.
+
+Which plugins the commands act on: the ones Claude Code installed from the `roommates`
+marketplace, read from `~/.claude/plugins/installed_plugins.json` (or the newest version in the
+plugin cache when that file is missing). `--plugin-dir DIR` adds a plugin folder, and
+`--from-checkout` uses the `plugins/` of the repo checkout the command runs from; both win over an
+installed plugin of the same name, which is how I test a change before releasing it.
+
+## doctor
+
+**The gotcha.** Seven plugins, each with its own dependencies (Node for the browser, Docker for
+test databases, systemd for timers), one config file they all read, and services that run outside
+any session. When something doesn't work, the cause is usually in a different plugin from the
+one that failed: the browser MCP server is down because its service runs a shim that was never
+linked.
+
+**What it does.** `roommates doctor` runs each installed plugin's `doctor.py` (in parallel, 10 s
+each, `--timeout` to change it) and prints its `ok` / `warn` / `fail` lines under the plugin's
+name. A `doctor.py` that hangs is stopped with everything it started, and counts as a `fail`.
+Then the checks only the core can make:
+
+- **config**: the file parses, and every key in it is one some installed plugin reads. A key
+  nobody reads is usually a typo (`[browsr]`) or left over from a plugin you removed.
+- **shims**: every roommates shim in `bin_dir` resolves to a live install.
+- **services**: each installed service is enabled and running (a timer: scheduled), and runs a
+  shim that exists.
+
+```
+$ roommates doctor
+roommates 0.1.0 on linux (Linux 6.8.0, Python 3.12.3)
+Claude Code: 2.1.0 (Claude Code)
+config: ~/.config/roommates/config.toml parses
+
+roommates  0.1.0, installed: ~/.claude/plugins/cache/roommates/roommates/0.1.0
+  ok python: 3.12.3
+  ok python3: /usr/bin/python3
+  ok config: ~/.config/roommates/config.toml
+  ok bin_dir: ~/.local/bin is on PATH
+  warn config: browsr.cdp_port: no installed plugin reads it (a typo, or a plugin that isn't installed)
+  ok shims: 6 in ~/.local/bin, all resolve to a live install
+  ok service roommates-mem-watch.timer: installed, enabled, scheduled
+...
+```
+
+It exits 1 if any check failed. `--json` gives the same report for scripts, `--plugin browser`
+runs one plugin's checks.
+
+## config
+
+All plugins read one file, `~/.config/roommates/config.toml` (`$ROOMMATES_CONFIG` overrides the
+path). Every key is optional.
+
+```
+roommates config init --dry-run     # show the file it would write
+roommates config init               # write it; refuses if the file exists
+roommates config init --force       # replace it; the old one is kept as config.toml.bak-<time>
+roommates config show               # every key in effect, and whether it is a default
+roommates config validate           # check it; exit 1 on errors
+roommates config edit               # $VISUAL or $EDITOR, then validate
+```
+
+`init` stitches every installed plugin's `config.example.toml` together in a fixed order (core,
+browser, guards, memory, dev, sessions, prompt-lint), under a header that explains the kill
+switches and `ROOMMATES_DISABLE`. Two plugins can both document a table such as `[hooks]`; the
+stitched file holds it once, with the second plugin's lines folded into it, so the result is
+always valid TOML. It writes the file with mode 644, and an empty `secrets.env` with mode 600
+next to it if there is none. Database URLs go in `secrets.env`, never in the config.
+
+`validate` parses the file with the same small parser the plugins use on Python 3.9, so a file
+that only Python 3.11's `tomllib` can read (a multi-line string, say) is an error, not a surprise
+on a Mac. It checks the type of every key a plugin documents (`limit = "four"` where the default
+is `4`), and warns about keys no installed plugin reads.
+
+## link
+
+**The gotcha.** Claude Code installs a plugin into a versioned folder,
+`~/.claude/plugins/cache/roommates/roommates-memory/0.1.0/`, and the next update moves it to
+`.../0.2.0/` and removes the old one. A systemd unit whose `ExecStart` points into the old folder
+starts failing with `status=203/EXEC` the day after the update, and so does any alias in your
+shell config. Inside a session the right folder's `bin/` is on PATH; outside a session nothing
+is.
+
+**What it does.** `roommates link` writes one small `sh` script per CLI into `[general] bin_dir`
+(default `~/.local/bin`). When it runs, the shim reads `installed_plugins.json` to find the
+plugin's current folder (falling back to the newest version in the cache) and execs the CLI from
+there. Services always call the shim, so a plugin update needs no re-install.
+
+```
+$ roommates link
+link  ~/.local/bin/mem-watch -> roommates-memory
+link  ~/.local/bin/roommates -> roommates
+link  ~/.local/bin/stop-idle-sessions -> roommates-memory
+```
+
+- It never overwrites a file it didn't write: shims carry a `# roommates-shim` header, and any
+  other file of the same name is left alone and reported (exit 1).
+- Running it again updates changed shims and removes the ones whose CLI is gone.
+- After you uninstall a plugin, its shims stop with a clear message and exit 127 instead of
+  running a stale copy:
+  `roommates shim: roommates-memory is not installed (...). Install it with: claude plugin install roommates-memory@roommates, or remove the shims with: roommates link --remove`
+- Shims made with `--plugin-dir` or `--from-checkout` point at that folder instead.
+- It warns when `bin_dir` isn't on your PATH and prints the `export PATH=...` line to add.
+
+## services
+
+Plugins describe their background jobs in `services/*.json`: a **daemon** that is kept running
+(the shared browser MCP server) or a **timer** that runs every N seconds (`mem-watch`, the
+worktree sweep). Nothing is installed unless you name it.
+
+```
+roommates services list
+roommates services install mem-watch --dry-run      # the exact files and commands
+roommates services install mem-watch worktree-sweep
+roommates services status
+roommates services uninstall mem-watch
+```
+
+**Linux and WSL** get systemd user units in `~/.config/systemd/user/`, followed by
+`systemctl --user daemon-reload` and `enable --now`. A daemon gets `Restart=always` and
+`RestartSec=2` (and gives up after 10 failed starts in a minute, so a broken one doesn't spin
+forever); a timer gets a `.timer` unit that first fires a minute after it starts and then every
+`interval_seconds`. Logs go to the journal: `journalctl --user -u roommates-mem-watch`. Every
+unit's `ExecStart` is the shim's absolute path, and its `PATH` is the one you ran `install` from,
+minus the versioned plugin folders.
+
+A service with `instances_from` runs once per entry of a config array. The dev plugin's Postgres
+MCP server uses `"instances_from": "dev.databases"`, so with two `[[dev.databases]]` entries named
+`app-dev` and `app-test`, install writes one template unit, `roommates-pg-mcp@.service`, and
+enables `roommates-pg-mcp@app-dev.service` and `roommates-pg-mcp@app-test.service`. Remove an
+entry from the config, run `install` again, and its instance is disabled.
+
+**WSL** needs systemd turned on, which it isn't by default on older setups. `install` checks and,
+when it's off, says how: add `[boot]` / `systemd=true` to `/etc/wsl.conf` (needs sudo), then
+`wsl.exe --shutdown` from Windows and reopen the distro.
+
+**macOS** gets launchd agents in `~/Library/LaunchAgents/dev.roommates.<name>.plist`
+(`KeepAlive` for daemons, `StartInterval` for timers), loaded with
+`launchctl bootstrap gui/$UID`. Their output goes to `~/.cache/roommates/<name>.log`.
+
+Re-running `install` only rewrites files that changed, and only restarts units whose file
+changed and that were running.
+
+## Uninstall everything
+
+```
+roommates services uninstall --all    # every unit or agent roommates installed, even for removed plugins
+roommates link --remove               # every roommates shim in bin_dir, nothing else
+rm -r ~/.config/roommates             # the config and secrets.env, if you won't need them again
+rm -r ~/.local/state/roommates ~/.cache/roommates
+claude plugin uninstall roommates-browser@roommates    # and so on, for each plugin
+```
+
+`services uninstall --all` finds what to remove from the files on disk (units marked
+`# roommates-service`, agents labelled `dev.roommates.*`), so it works after the plugins that
+offered them are gone. Do it before `link --remove`, while the shims still exist to stop cleanly.
+
+## What is untested
+
+- **macOS**: the launchd agents are only tested against a fake `launchctl` (the plist content
+  and the commands are checked, and CI runs the tests on macOS), never loaded on a real Mac.
+- **systemd**: the unit files and the `systemctl` command sequence are checked in tests against a
+  fake `systemctl`. On a real Linux/WSL machine I have only run `install --dry-run`, not a real
+  install.
+- **WSL without systemd** is tested by faking the check, not on a distro with systemd off.
