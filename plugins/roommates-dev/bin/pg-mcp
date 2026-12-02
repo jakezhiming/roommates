@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+"""pg-mcp: one shared Postgres MCP server per configured database, over HTTP on localhost,
+instead of a private stdio copy in every session.
+
+  pg-mcp ls [--json]                 configured databases, their ports and whether they're up
+  pg-mcp serve NAME [--dry-run]      run the server for NAME in the foreground (what the service runs)
+  pg-mcp install [--dry-run]         install the pinned postgres-mcp with `uv tool install`
+  pg-mcp add-to-claude NAME          print the `claude mcp add` command for NAME
+
+Databases come from [[dev.databases]] in the roommates config. Their URLs come from secrets.env
+by the variable named in url_env, and reach the server through its environment: never argv
+(where `ps` shows them), never a log. Access is restricted (read-only) unless set otherwise.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import socket
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+LAUNCHER = os.path.normpath(os.path.join(HERE, "..", "mcp", "pg_mcp_launcher.py"))
+# postgres-mcp 0.3.0 pins a pglast release that PyPI no longer has; this file overrides it.
+OVERRIDES = os.path.normpath(os.path.join(HERE, "..", "mcp", "postgres-mcp-overrides.txt"))
+POSTGRES_MCP = "postgres-mcp==0.3.0"
+MCP_SDK = "mcp==1.30.0"  # postgres-mcp 0.3.0 imports mcp.server.fastmcp, which the 2.x SDK renamed
+ACCESS_MODES = ("restricted", "unrestricted")
+EXIT_TAKEN = 3
+
+EPILOG = f"""\
+config (~/.config/roommates/config.toml):
+  [[dev.databases]]
+  name = "app-dev"
+  port = 18520
+  url_env = "APP_DEV_DATABASE_URL"   # a line in ~/.config/roommates/secrets.env (mode 600)
+  access = "restricted"              # or "unrestricted": writes allowed, no read-only transaction
+
+examples:
+  pg-mcp install                     # uv tool install {POSTGRES_MCP} --with {MCP_SDK}
+  pg-mcp serve app-dev --dry-run
+  pg-mcp ls
+  pg-mcp add-to-claude app-dev       # then run the printed command once
+
+Run `serve` as a service (`roommates services install`) so one server per database is shared by
+every session.
+
+exit codes:
+  0  ok
+  1  error (unknown database, missing secret, postgres-mcp not installed, bad config)
+  2  usage error
+  3  the database's port is already taken
+"""
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def databases(cfg: dict) -> list:
+    """[[dev.databases]] validated, with defaults filled in. Raises ConfigError."""
+    raw = rc.get(cfg, "dev.databases", [])
+    if not isinstance(raw, list):
+        raise ConfigError("dev.databases must be an array of tables ([[dev.databases]])")
+    out, names, ports = [], set(), set()
+    for i, d in enumerate(raw):
+        where = f"[[dev.databases]] #{i + 1}"
+        if not isinstance(d, dict):
+            raise ConfigError(f"{where} is not a table")
+        name = d.get("name")
+        if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name):
+            raise ConfigError(f"{where}: name must be letters, digits, '-' and '_'")
+        where = f"[[dev.databases]] {name}"
+        port = d.get("port")
+        if isinstance(port, bool) or not isinstance(port, int) or not 1024 <= port <= 65535:
+            raise ConfigError(f"{where}: port must be a number from 1024 to 65535")
+        url_env = d.get("url_env")
+        if not isinstance(url_env, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", url_env):
+            raise ConfigError(f"{where}: url_env must name a variable in secrets.env")
+        access = d.get("access", "restricted")
+        if access not in ACCESS_MODES:
+            raise ConfigError(f"{where}: access must be 'restricted' or 'unrestricted'")
+        pool = d.get("pool_max", 10)
+        timeout = d.get("statement_timeout_ms", 30000 if access == "restricted" else 0)
+        for k, v, low in (("pool_max", pool, 1), ("statement_timeout_ms", timeout, 0)):
+            if isinstance(v, bool) or not isinstance(v, int) or v < low:
+                raise ConfigError(f"{where}: {k} must be a whole number, at least {low}")
+        if name in names:
+            raise ConfigError(f"{where}: name used twice")
+        if port in ports:
+            raise ConfigError(f"{where}: port {port} used twice")
+        names.add(name)
+        ports.add(port)
+        out.append({"name": name, "port": port, "url_env": url_env, "access": access, "pool_max": pool, "statement_timeout_ms": timeout})
+    return out
+
+
+def load(cfg: dict | None = None) -> list:
+    try:
+        return databases(cfg if cfg is not None else rc.load_config())
+    except (ConfigError, rc.TomlError) as e:
+        rc.die(f"config: {e}")
+    return []
+
+
+def find(dbs: list, name: str) -> dict:
+    for d in dbs:
+        if d["name"] == name:
+            return d
+    known = ", ".join(d["name"] for d in dbs) or "none configured"
+    rc.die(f"no database named {name!r} in [[dev.databases]] ({known})")
+    return {}
+
+
+def tool_python(cfg: dict) -> str:
+    """postgres-mcp's own interpreter: [dev.pg_mcp] python, else <uv tool dir>/postgres-mcp/bin/python."""
+    forced = str(rc.get(cfg, "dev.pg_mcp.python", "") or "")
+    if forced:
+        return rc.expand(forced)
+    tool_dir = ""
+    if rc.which("uv"):
+        try:
+            tool_dir = subprocess.run(["uv", "tool", "dir"], capture_output=True, text=True, timeout=10, check=False).stdout.strip()
+        except (OSError, subprocess.TimeoutExpired):
+            tool_dir = ""
+    if not tool_dir:
+        tool_dir = os.environ.get("UV_TOOL_DIR") or os.path.join(
+            os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "uv", "tools"
+        )
+    return os.path.join(tool_dir, "postgres-mcp", "bin", "python")
+
+
+def server_env(db: dict, url: str, base: dict) -> dict:
+    """The server's environment: the URL in DATABASE_URI, and for restricted access a session
+    that is read-only by default, with a server-side statement timeout."""
+    env = dict(base)
+    env["DATABASE_URI"] = url
+    opts = []
+    if db["access"] == "restricted":
+        opts.append("-c default_transaction_read_only=on")
+    if db["statement_timeout_ms"]:
+        opts.append(f"-c statement_timeout={db['statement_timeout_ms']}")
+    if opts:
+        env["PGOPTIONS"] = " ".join(opts)
+    else:
+        env.pop("PGOPTIONS", None)
+    return env
+
+
+def server_argv(python: str, db: dict) -> list:
+    return [python, LAUNCHER, f"--access-mode={db['access']}", "--http-port", str(db["port"]), "--pool-max", str(db["pool_max"])]
+
+
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3):
+            return True
+    except OSError:
+        return False
+
+
+def cmd_serve(args: argparse.Namespace, cfg: dict) -> int:
+    db = find(load(cfg), args.name)
+    secrets = rc.load_secrets()
+    url = secrets.get(db["url_env"], "")
+    if not url:
+        rc.die(f"{db['url_env']} is not set in {rc.secrets_path()}")
+    python = tool_python(cfg)
+    argv = server_argv(python, db)
+    env = server_env(db, url, dict(os.environ))
+    if args.dry_run:
+        print("would run: " + shlex.join(argv))
+        print(f"  DATABASE_URI from {db['url_env']} in {rc.secrets_path()} (not shown)")
+        if "PGOPTIONS" in env:
+            print(f"  PGOPTIONS={env['PGOPTIONS']}")
+        print(f"  serves http://127.0.0.1:{db['port']}/mcp ({db['access']})")
+        return 0
+    if not os.access(python, os.X_OK):
+        rc.die(f"postgres-mcp is not installed ({python} missing): run `pg-mcp install`")
+    if port_open(db["port"]):
+        sys.stderr.write(f"pg-mcp: port {db['port']} is already taken (`pg-mcp ls`); is {db['name']} already running as a service?\n")
+        return EXIT_TAKEN
+    sys.stderr.write(f"pg-mcp: serving {db['name']} ({db['access']}) on http://127.0.0.1:{db['port']}/mcp\n")
+    sys.stderr.flush()
+    os.execve(python, argv, env)
+    return 0
+
+
+def cmd_ls(args: argparse.Namespace, cfg: dict) -> int:
+    dbs = load(cfg)
+    secrets = rc.load_secrets()
+    rows = [
+        {
+            "name": d["name"],
+            "port": d["port"],
+            "access": d["access"],
+            "url": f"http://127.0.0.1:{d['port']}/mcp",
+            "up": port_open(d["port"]),
+            "secret_set": bool(secrets.get(d["url_env"])),
+            "url_env": d["url_env"],
+        }
+        for d in dbs
+    ]
+    if args.json:
+        print(json.dumps(rows, indent=1))
+        return 0
+    if not rows:
+        print("no databases configured ([[dev.databases]] in " + rc.config_path() + ")")
+        return 0
+    print(f"{'NAME':<20} {'PORT':<6} {'ACCESS':<13} {'STATUS':<6} SECRET")
+    for r in rows:
+        secret = r["url_env"] if r["secret_set"] else f"{r['url_env']} MISSING"
+        print(f"{r['name']:<20} {r['port']:<6} {r['access']:<13} {'up' if r['up'] else 'down':<6} {secret}")
+    return 0
+
+
+def install_argv() -> list:
+    return ["uv", "tool", "install", POSTGRES_MCP, "--with", MCP_SDK, "--overrides", OVERRIDES]
+
+
+def cmd_install(args: argparse.Namespace, cfg: dict) -> int:
+    argv = install_argv()
+    if args.dry_run:
+        print("would run: " + shlex.join(argv))
+        return 0
+    if not rc.which("uv"):
+        rc.die("uv is not installed (https://docs.astral.sh/uv/); then run: " + shlex.join(argv))
+    print("running: " + shlex.join(argv), flush=True)
+    return subprocess.run(argv, check=False).returncode
+
+
+def cmd_add(args: argparse.Namespace, cfg: dict) -> int:
+    db = find(load(cfg), args.name)
+    print(shlex.join(["claude", "mcp", "add", "--transport", "http", "--scope", "user", db["name"], f"http://127.0.0.1:{db['port']}/mcp"]))
+    return 0
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="pg-mcp", description=__doc__.split("\n\n")[0], epilog=EPILOG, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    sub = ap.add_subparsers(dest="command", metavar="COMMAND")
+    p = sub.add_parser("ls", help="configured databases, ports, access mode, up or down")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_ls)
+    p = sub.add_parser("serve", help="run NAME's server in the foreground")
+    p.add_argument("name")
+    p.add_argument("--dry-run", action="store_true", help="print the command (the URL is never shown)")
+    p.set_defaults(fn=cmd_serve)
+    p = sub.add_parser("install", help=f"uv tool install {POSTGRES_MCP}")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("add-to-claude", help="print the `claude mcp add` command for NAME (doesn't run it)")
+    p.add_argument("name")
+    p.set_defaults(fn=cmd_add)
+    args = ap.parse_args(argv)
+    if not getattr(args, "fn", None):
+        ap.print_help()
+        return 2
+    try:
+        cfg = rc.load_config()
+    except rc.TomlError as e:
+        rc.die(f"bad config {rc.config_path()}: {e}")
+    return args.fn(args, cfg)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
