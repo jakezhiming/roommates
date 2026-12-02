@@ -201,8 +201,13 @@ def test_named_and_stop_all(denv, fake_engine, h):
     denv.run("test-pg", "start")
     assert set(fake_engine.containers()) == {NAME, "roommates-test-pg-billing"}
     assert denv.run("test-pg", "dsn", "--name", "billing").returncode == 0
+    r = denv.run("test-pg", "stop", "--all", "--dry-run")
+    assert r.stdout.count("would run: fake-docker rm -f") == 2 and "removed" not in r.stdout
     r = denv.run("test-pg", "stop", "--all")
     assert r.stdout.count("removed") == 2 and fake_engine.containers() == {}
+    for extra in ((), ("--dry-run",)):
+        r = denv.run("test-pg", "stop", "--all", *extra)
+        assert r.returncode == 0 and r.stdout.strip() == "no test-pg containers to stop"
 
 
 def test_dry_run_changes_nothing(denv, fake_engine, h):
@@ -210,6 +215,9 @@ def test_dry_run_changes_nothing(denv, fake_engine, h):
     r = denv.run("test-pg", "start", "--dry-run", "--migrate", "echo hi")
     assert r.returncode == 0
     assert "would run: fake-docker run -d" in r.stdout and "would migrate: echo hi" in r.stdout
+    # It says what it would do, never that it happened.
+    assert "test-pg: would start roommates-test-pg-" in r.stderr and "ready" not in r.stderr
+    assert "DSN=" not in r.stdout and "would be ready at: postgresql://postgres:postgres@127.0.0.1:" in r.stdout
     assert fake_engine.containers() == {}
     assert set(fake_engine.verbs()) <= {"ps"}
     assert not os.path.exists(denv.state("test-pg", NAME + ".json"))
