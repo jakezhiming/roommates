@@ -74,7 +74,7 @@ def test_hooks_json():
         hooks = json.load(fh)
     (entry,) = hooks["hooks"]["PreToolUse"]
     (h,) = entry["hooks"]
-    assert entry["matcher"] == "Bash" and h["command"].endswith("|| true")
+    assert entry["matcher"] == "Bash|Monitor" and h["command"].endswith("|| true")
     assert os.path.exists(os.path.join(PLUGIN, "hooks", "heavy_cmd_guard.py"))
     assert h["timeout"] == doctor.HOOK_TIMEOUT and h["timeout"] > 100 + 5  # longer than the default wait
 

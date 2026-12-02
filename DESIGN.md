@@ -33,7 +33,7 @@ browser or the CLIs someone might want on their own.
 | `roommates` | `/roommates:setup` skill, `roommates` CLI (`doctor`, `config`, `link`, `services`), the shared library | no |
 | `roommates-browser` | shared Playwright MCP launcher (`browser-mcp`), Chrome launcher (`browser-up`), `browser-lock` CLI, in-page overlay (lock, pill, action cursor), the `browser` skill, a `SessionEnd` hook that frees the session's window | adds an MCP server and a `SessionEnd` hook |
 | `roommates-guards` | hooks: self-match guard, helper-model nudge, write guard, context nudge | hooks on every Bash, Monitor and Agent call and every prompt |
-| `roommates-memory` | hook: heavy-command guard; CLIs: `mem-watch`, `stop-idle-sessions`; earlyoom template | hook on every Bash call; optional user timers |
+| `roommates-memory` | hook: heavy-command guard; CLIs: `mem-watch`, `stop-idle-sessions`; earlyoom template | hook on every Bash and Monitor call; optional user timers |
 | `roommates-dev` | CLIs: `dev-server`, `test-pg`, `pg-mcp`; the shared Postgres MCP launcher; the `dev-servers` skill | no hooks |
 | `roommates-sessions` | CLIs: `session-digest`, `worktree-sweep`, `worktree-move`, `handoff-save`; skills: `handoff`, `pickup`, `to-worktree`, `to-checkout` | optional user timer |
 | `roommates-prompt-lint` | CLI: `prompt-budget`; skill: `prompt-lint` | no |
