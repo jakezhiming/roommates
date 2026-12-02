@@ -121,6 +121,23 @@ def test_remove_only_removes_shims(env, alpha, cli):
     assert "no roommates shims in ~/.local/bin" in out
 
 
+def test_renamed_copies_and_links_are_left_alone(env, alpha, cli):
+    """A backup of a shim under another name used to be deleted as a stale shim by the next link."""
+    cli("link")
+    shim = os.path.join(env.bin_dir, "alpha-cli")
+    backup = os.path.join(env.bin_dir, "alpha-cli.bak")
+    shutil.copy(shim, backup)
+    os.symlink(shim, os.path.join(env.bin_dir, "ac"))
+    for args in (("link",), ("link", "--dry-run"), ("link", "--remove", "--dry-run")):
+        code, out, _ = cli(*args)
+        assert code == 0
+        assert "leave   ~/.local/bin/alpha-cli.bak alone (a copy of the alpha-cli shim" in out
+        assert "remove ~/.local/bin/alpha-cli.bak" not in out and "remove ~/.local/bin/ac" not in out
+    assert os.path.exists(backup) and os.path.islink(os.path.join(env.bin_dir, "ac"))
+    code, out, _ = cli("link", "--remove")
+    assert code == 0 and os.path.exists(backup) and not os.path.exists(shim)
+
+
 def test_bin_dir_option_and_config(env, alpha, cli, tmp_path):
     cli("link", "--bin-dir", str(tmp_path / "mybin"))
     assert os.path.exists(tmp_path / "mybin" / "alpha-cli")

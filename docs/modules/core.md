@@ -140,7 +140,9 @@ link  ~/.local/bin/stop-idle-sessions -> roommates-memory
 
 - It never overwrites a file it didn't write: shims carry a `# roommates-shim` header, and any
   other file of the same name is left alone and reported (exit 1).
-- Running it again updates changed shims and removes the ones whose CLI is gone.
+- Running it again updates changed shims and removes the ones whose CLI is gone. It only
+  manages a shim named after its own CLI: a copy under another name (`test-pg.bak`) or a link
+  to one is left alone and mentioned.
 - After you uninstall a plugin, its shims stop with a clear message and exit 127 instead of
   running a stale copy:
   `roommates shim: roommates-memory is not installed (...). Install it with: claude plugin install roommates-memory@roommates, or remove the shims with: roommates link --remove`
