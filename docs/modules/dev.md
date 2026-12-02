@@ -117,6 +117,12 @@ dev-server stop --all --dry-run
 for, and only if the group's leader is still the process it started (pid and start time). Stop
 sends SIGTERM to the group, waits `[dev] stop_grace_seconds` (10), then SIGKILL.
 
+Outside Claude Code there's no session id, so every plain terminal shares the same session key.
+A bare `dev-server stop` there could stop servers you started in another terminal, so it is
+refused (exit 2) with a list of the servers started outside a session. Name them
+(`dev-server stop web`), or use `--cwd DIR` or `--all`. Inside a session, a bare `stop` stops
+that session's servers as before.
+
 `run` and `stop` take `--dry-run`. Exit codes are in `dev-server --help`.
 
 **Turning it off.** There's nothing running in the background. Stop using the command, or
@@ -166,6 +172,10 @@ test-pg start --name billing --db billing_test    # a second one, by name
 ```
 
 `start` and `stop` take `--dry-run`, which prints the engine commands.
+
+Outside Claude Code, every plain terminal shares one database (`roommates-test-pg-manual`), so a
+bare `test-pg stop` there is refused (exit 2) with a list of the containers started outside a
+session. Pass `--name N` (`--name manual` for that shared one) or `--all`.
 
 **Turning it off.** Don't run it. `test-pg stop --all` removes every container it made.
 

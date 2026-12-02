@@ -51,10 +51,13 @@ examples:
   dev-server stop --cwd ~/code/my-project/.claude/worktrees/fix-login   # before removing it
   dev-server logs web -n 100
 
+Outside Claude Code, a bare `dev-server stop` is refused: every plain terminal shares one
+session key, so name the servers, or use --cwd DIR or --all.
+
 exit codes:
   0  ok
   1  error (wait timed out, no such server, command failed to start)
-  2  usage error
+  2  usage error, or a bare `stop` outside a Claude Code session
   3  the port is taken, or this session already runs a server with that name
   run exits with the server's own exit code once it stops.
 """
@@ -590,6 +593,20 @@ def _under(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip(os.sep) + os.sep)
 
 
+def refuse_bare_stop(outside: list) -> int:
+    """Outside Claude Code every terminal shares one session key, so a bare `stop` could hit
+    servers another terminal (or the human) started. Say what it would have stopped instead."""
+    sys.stderr.write("dev-server: not in a Claude Code session, so a bare `stop` can't tell this terminal's servers from others'.\n")
+    if outside:
+        sys.stderr.write("Servers started outside a session:\n")
+        for d in outside:
+            sys.stderr.write(f"  {d.get('name')} (pid {d.get('pid')}, port {d.get('port') or '-'}, cwd {home_short(d.get('cwd', '?'))})\n")
+    else:
+        sys.stderr.write("No servers were started outside a session.\n")
+    sys.stderr.write("Name them (`dev-server stop web`), or use --cwd DIR or --all (tracked servers only).\n")
+    return 2
+
+
 def cmd_stop(args: argparse.Namespace) -> int:
     cfg = load_cfg()
     if sum(bool(x) for x in (args.names, args.cwd, args.all)) > 1:
@@ -603,6 +620,8 @@ def cmd_stop(args: argparse.Namespace) -> int:
         targets = [d for d in entries if _under(d.get("cwd", ""), rc.expand(args.cwd))]
     else:
         mine = [d for d in entries if d.get("session") == me]
+        if not me and not args.names:
+            return refuse_bare_stop(mine)
         targets = [d for d in mine if not args.names or d.get("name") in args.names]
     missing = [n for n in args.names if n not in {d.get("name") for d in targets}]
     if not targets:
@@ -706,7 +725,12 @@ def main(argv: list | None = None) -> int:
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_ls)
 
-    p = sub.add_parser("stop", help="stop servers (this session's by default); never touches untracked processes")
+    p = sub.add_parser(
+        "stop",
+        help="stop servers (this session's by default); never touches untracked processes",
+        description="Stop tracked servers. With no NAME, --cwd or --all it stops this session's servers; outside a Claude "
+        "Code session that is refused (exit 2), because plain terminals all share one session key.",
+    )
     p.add_argument("names", nargs="*", metavar="NAME", help="this session's servers to stop (default: all of this session's)")
     p.add_argument("--cwd", help="stop every server started under DIR, from any session")
     p.add_argument("--all", action="store_true", help="stop every tracked server, from any session")

@@ -305,3 +305,33 @@ def test_leftovers_in_the_group_are_stopped_when_the_main_process_exits(denv, h)
     assert r.returncode == 0, r.stderr
     assert h.wait_for(lambda: not h.port_open(port), 5)
     assert leases(denv) == []
+
+
+def test_bare_stop_outside_a_session_refuses_and_lists(denv, servers, h):
+    outside, inside = h.free_port(), h.free_port()
+    servers("by-hand", outside, session="")
+    servers("agent", inside, session="sessionB0000")
+    no_session = {"CLAUDE_CODE_SESSION_ID": ""}
+
+    r = denv.run("dev-server", "stop", env=no_session)
+    assert r.returncode == 2
+    assert "not in a Claude Code session" in r.stderr
+    listed = r.stderr.split("Servers started outside a session:")[1].split("Name them")[0]
+    assert "by-hand (pid " in listed and f"port {outside}" in listed and "agent" not in listed
+    assert "--cwd DIR or --all" in r.stderr
+    assert h.port_open(outside) and h.port_open(inside)
+
+    r = denv.run("dev-server", "stop", "by-hand", env=no_session)
+    assert r.returncode == 0 and "stopped: by-hand" in r.stdout
+    assert h.wait_for(lambda: not h.port_open(outside)) and h.port_open(inside)
+
+    r = denv.run("dev-server", "stop", env=no_session)
+    assert r.returncode == 2 and "No servers were started outside a session" in r.stderr
+    r = denv.run("dev-server", "stop", "--all", env=no_session)
+    assert r.returncode == 0 and "stopped: agent" in r.stdout
+
+
+def test_bare_stop_inside_a_session_is_unchanged(denv, servers, h):
+    servers("web", h.free_port())
+    r = denv.run("dev-server", "stop")
+    assert r.returncode == 0 and "stopped: web" in r.stdout

@@ -245,3 +245,30 @@ def test_usage_errors(denv, fake_engine):
     r = denv.run("test-pg", "ls")
     assert r.returncode == 1 and "port range" in r.stderr
     assert "exit codes" in denv.run("test-pg", "--help").stdout
+
+
+def test_bare_stop_outside_a_session_refuses_and_lists(denv, fake_engine, h):
+    port_range(denv, h)
+    no_session = {"CLAUDE_CODE_SESSION_ID": ""}
+    assert denv.run("test-pg", "start", env=no_session).returncode == 0
+    denv.run("test-pg", "start")  # one from a session, which must not be listed
+    assert set(fake_engine.containers()) == {"roommates-test-pg-manual", NAME}
+
+    r = denv.run("test-pg", "stop", env=no_session)
+    assert r.returncode == 2 and "not in a Claude Code session" in r.stderr
+    assert "  roommates-test-pg-manual\n" in r.stderr and NAME not in r.stderr
+    assert "--name N" in r.stderr and "--all" in r.stderr
+    assert set(fake_engine.containers()) == {"roommates-test-pg-manual", NAME}
+    assert "rm" not in fake_engine.verbs()
+
+    r = denv.run("test-pg", "stop", "--name", "manual", env=no_session)
+    assert r.returncode == 0 and "removed roommates-test-pg-manual" in r.stdout
+    r = denv.run("test-pg", "stop", "--all", env=no_session)
+    assert r.returncode == 0 and f"removed {NAME}" in r.stdout
+
+
+def test_bare_stop_inside_a_session_is_unchanged(denv, fake_engine, h):
+    port_range(denv, h)
+    denv.run("test-pg", "start")
+    r = denv.run("test-pg", "stop")
+    assert r.returncode == 0 and f"removed {NAME}" in r.stdout
