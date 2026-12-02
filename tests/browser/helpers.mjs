@@ -53,20 +53,34 @@ export async function launchChromium(exe, extraArgs = []) {
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
     '--window-size=1200,800', ...extraArgs, 'about:blank',
-  ], { stdio: 'ignore', env });
+  ], { stdio: 'ignore', env, detached: true }); // its own process group, so close() can end every helper
   const portFile = join(dir, 'DevToolsActivePort');
   await waitFor(() => existsSync(portFile) && readFileSync(portFile, 'utf8').includes('\n'), { timeout: 15000, what: 'Chromium to start' });
   const port = Number(readFileSync(portFile, 'utf8').split('\n')[0]);
   const url = `http://127.0.0.1:${port}`;
+  const exited = new Promise((r) => proc.once('exit', r));
   return {
     port, url, proc, dir,
     async close() {
       if (proc.exitCode === null) {
-        proc.kill('SIGTERM');
-        await Promise.race([new Promise((r) => proc.once('exit', r)), sleep(3000)]);
-        if (proc.exitCode === null) proc.kill('SIGKILL');
+        // Ask it to quit (it flushes the profile and stops its helpers), then make sure.
+        try {
+          const { webSocketDebuggerUrl } = await (await fetch(`${url}/json/version`, { signal: AbortSignal.timeout(2000) })).json();
+          const ws = new WebSocket(webSocketDebuggerUrl);
+          await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+          ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
+        } catch {}
+        await Promise.race([exited, sleep(5000)]);
+        try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
       }
-      rmSync(dir, { recursive: true, force: true });
+      for (let i = 0; i < 30; i++) {
+        try {
+          rmSync(dir, { recursive: true, force: true });
+          return;
+        } catch {
+          await sleep(100); // a helper process still writing to the profile
+        }
+      }
     },
   };
 }
