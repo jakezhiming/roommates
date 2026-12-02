@@ -191,7 +191,9 @@ process's command line, where `ps` shows it.
 - `pg-mcp serve NAME` runs [postgres-mcp](https://github.com/crystaldba/postgres-mcp) 0.3.0 for
   the `[[dev.databases]]` entry NAME, on `http://127.0.0.1:<port>/mcp`. Run it as a service:
   `services/pg-mcp.json` describes one daemon per configured database, which the core plugin's
-  `roommates services install` turns into systemd user units or launchd agents.
+  `roommates services install pg-mcp` turns into a systemd template unit with one instance per
+  database (`roommates-pg-mcp@app-dev.service`) or one launchd agent per database
+  (`dev.roommates.pg-mcp.app-dev`).
 - Each session connects with `claude mcp add --transport http --scope user app-dev
   http://127.0.0.1:18520/mcp`. `pg-mcp add-to-claude app-dev` prints that command; it doesn't run
   it.
@@ -206,6 +208,14 @@ process's command line, where `ps` shows it.
 - The HTTP server is stateless: no MCP session lives in it, so restarting it doesn't strand the
   clients. It only accepts requests whose `Host` and `Origin` are localhost, so a web page you
   visit can't reach it through DNS rebinding. Anything else gets `421 Invalid Host header`.
+
+The service sets no OOM priority. A draft of the spec asked for `oom_score_adjust = 100`, which
+the core never applied. I dropped it rather than teach the core to: recent systemd already runs
+user units at its `DefaultOOMScoreAdjust`, 200 here (`systemctl --user show -p
+DefaultOOMScoreAdjust`), so 100 would have made the server a *less* likely pick, and a user unit
+can't go below its manager's own value (100 for `user@.service`). launchd has no equivalent. The
+server is small and restarts on its own, so the kernel's usual pick, the biggest process, is the
+right one.
 
 postgres-mcp 0.3.0, the latest release, only speaks stdio and the deprecated SSE transport, has a
 fixed pool of 5 connections, and rejects every `EXPLAIN ANALYZE` in restricted mode. A small

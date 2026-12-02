@@ -82,6 +82,7 @@ def plugin(env, alpha):
         ({"platforms": ["windows"]}, "platforms must be a list of"),
         ({"instances_from": "dev databases"}, "instances_from must be a dotted config key"),
         ({"instances_from": "dev.databases"}, "instances_from needs {name}"),
+        ({"oom_score_adjust": 100, "restart": "always"}, "unknown key(s) oom_score_adjust, restart"),
     ],
 )
 def test_bad_service_files(env, alpha, change, needle):
@@ -207,9 +208,9 @@ def test_systemd_template_snapshot(env, alpha):
 def test_launchd_plist_snapshot(env, alpha):
     svc = cs.parse(TIMER, plugin(env, alpha), "sweep.json")
     data = plistlib.loads(cs.launchd_plist(svc, "/sh/bin", "/sh/bin:/usr/bin"))
-    log = os.path.join(rc.cache_dir(), "roommates-alpha-sweep.log")
+    log = os.path.join(rc.cache_dir(), "alpha-sweep.log")
     assert data == {
-        "Label": "dev.roommates.roommates-alpha-sweep",
+        "Label": "dev.roommates.alpha-sweep",
         "ProgramArguments": ["/sh/bin/alpha-sweep", "--quiet"],
         "EnvironmentVariables": {"PATH": "/sh/bin:/usr/bin", "PYTHONUNBUFFERED": "1"},
         "RunAtLoad": True,
@@ -219,7 +220,7 @@ def test_launchd_plist_snapshot(env, alpha):
         "StartInterval": 1800,
     }
     daemon = plistlib.loads(cs.launchd_plist(cs.parse(PER_DB, plugin(env, alpha), "p.json"), "/sh/bin", "/usr/bin", "app-dev"))
-    assert daemon["Label"] == "dev.roommates.roommates-alpha-db.app-dev"
+    assert daemon["Label"] == "dev.roommates.alpha-db.app-dev"
     assert daemon["KeepAlive"] is True and "StartInterval" not in daemon
     assert daemon["ProgramArguments"] == ["/sh/bin/alpha-server", "--db", "app-dev", "--label", "db app-dev 100%"]
     text = cs.launchd_plist(svc, "/sh/bin", "/usr/bin").decode()
@@ -400,28 +401,28 @@ def test_macos_install_status_uninstall(env, alpha, cli, macos):
     agents = os.path.join(env.home, "Library", "LaunchAgents")
     uid = os.getuid()
     code, out, _ = cli("services", "install", "alpha-sweep", "alpha-db", "--dry-run")
-    assert "would write ~/Library/LaunchAgents/dev.roommates.roommates-alpha-sweep.plist:" in out
-    assert f"would run: launchctl bootstrap gui/{uid} {agents}/dev.roommates.roommates-alpha-db.app-dev.plist" in out
+    assert "would write ~/Library/LaunchAgents/dev.roommates.alpha-sweep.plist:" in out
+    assert f"would run: launchctl bootstrap gui/{uid} {agents}/dev.roommates.alpha-db.app-dev.plist" in out
     assert not os.path.exists(agents) and env.calls() == []
 
     code, out, err = cli("services", "install", "alpha-sweep", "alpha-db")
     assert code == 0, err
-    assert sorted(os.listdir(agents)) == ["dev.roommates.roommates-alpha-db.app-dev.plist", "dev.roommates.roommates-alpha-sweep.plist"]
+    assert sorted(os.listdir(agents)) == ["dev.roommates.alpha-db.app-dev.plist", "dev.roommates.alpha-sweep.plist"]
     assert env.calls() == [
-        f"launchctl enable gui/{uid}/dev.roommates.roommates-alpha-sweep",
-        f"launchctl bootout gui/{uid}/dev.roommates.roommates-alpha-sweep",
-        f"launchctl bootstrap gui/{uid} {agents}/dev.roommates.roommates-alpha-sweep.plist",
-        f"launchctl enable gui/{uid}/dev.roommates.roommates-alpha-db.app-dev",
-        f"launchctl bootout gui/{uid}/dev.roommates.roommates-alpha-db.app-dev",
-        f"launchctl bootstrap gui/{uid} {agents}/dev.roommates.roommates-alpha-db.app-dev.plist",
+        f"launchctl enable gui/{uid}/dev.roommates.alpha-sweep",
+        f"launchctl bootout gui/{uid}/dev.roommates.alpha-sweep",
+        f"launchctl bootstrap gui/{uid} {agents}/dev.roommates.alpha-sweep.plist",
+        f"launchctl enable gui/{uid}/dev.roommates.alpha-db.app-dev",
+        f"launchctl bootout gui/{uid}/dev.roommates.alpha-db.app-dev",
+        f"launchctl bootstrap gui/{uid} {agents}/dev.roommates.alpha-db.app-dev.plist",
     ]
     code, out, _ = cli("services", "status")
-    assert "dev.roommates.roommates-alpha-sweep" in out
+    assert "dev.roommates.alpha-sweep" in out
 
     open(env.log, "w").close()
     code, out, _ = cli("services", "uninstall", "--all")
     assert code == 0 and os.listdir(agents) == []
-    assert f"launchctl bootout gui/{uid}/dev.roommates.roommates-alpha-db.app-dev" in env.calls()
+    assert f"launchctl bootout gui/{uid}/dev.roommates.alpha-db.app-dev" in env.calls()
 
 
 # ---------------------------------------------------------------------------------------------

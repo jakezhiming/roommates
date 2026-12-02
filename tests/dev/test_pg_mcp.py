@@ -189,6 +189,7 @@ def test_service_spec(h):
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "plugins", "roommates-dev")
     with open(os.path.join(root, "services", "pg-mcp.json")) as fh:
         spec = json.load(fh)
+    assert spec["name"] == "roommates-pg-mcp"  # the core adds @<db> (systemd) or .<db> (launchd)
     assert spec["kind"] == "daemon" and spec["instances_from"] == "dev.databases"
     assert spec["command"] == ["pg-mcp", "serve", "{name}"]
     assert os.access(os.path.join(root, "bin", spec["command"][0]), os.X_OK)
