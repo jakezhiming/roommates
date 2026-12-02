@@ -282,13 +282,13 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
         c = existing.get(name)
         if c and c["running"]:
             port = int(label(c, "port"))
-            say(f"{name} already running on port {port}, reusing it")
+            say(f"{name} already running on port {port}, {'would reuse' if args.dry_run else 'reusing'} it")
         else:
             if c:
                 eng.call("rm", "-f", name, check=False, mutating=True)
             used = {int(label(x, "port", "0") or 0) for x in existing.values()}
             port = pick_port(s, used)
-            say(f"starting {name} ({s['image']}) on 127.0.0.1:{port}")
+            say(f"{'would start' if args.dry_run else 'starting'} {name} ({s['image']}) on 127.0.0.1:{port}")
             eng.call(
                 "run",
                 "-d",
@@ -334,6 +334,10 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
     ensure_db(eng, name, db, args.fresh)
     if mig:
         migrate(str(mig), port, db, root, args.dry_run)
+    if args.dry_run:
+        # Never a bare DSN= line: a script that reads it would think a database is there.
+        print(f"would be ready at: {dsn(port, db)}")
+        return 0
     stop_hint = f"test-pg stop --name {args.name}" if args.name else "test-pg stop"
     say(f"ready. Stop it with: {stop_hint}")
     print(f"DSN={dsn(port, db)}")
@@ -420,6 +424,8 @@ def cmd_stop(args: argparse.Namespace, cfg: dict) -> int:
         targets = [name] if find(eng, name) else []
         if not targets:
             print(f"{name} is not running")
+    if args.all and not targets:
+        print("no test-pg containers to stop")
     for name in targets:
         eng.call("rm", "-f", name, mutating=True)
         if not args.dry_run:
