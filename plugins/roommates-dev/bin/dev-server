@@ -197,7 +197,7 @@ def _listeners_lsof(port: int) -> list | None:
         cmd = cwd = ""
         try:
             cmd = subprocess.run(
-                ["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
+                ["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
             ).stdout.strip()
             cw = subprocess.run(
                 ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=5, check=False

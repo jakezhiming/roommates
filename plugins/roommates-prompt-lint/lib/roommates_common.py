@@ -724,7 +724,9 @@ def _looks_like_claude(pid: int) -> bool:
                 args = fh.read().split(b"\0")
             cmd = " ".join(a.decode("utf-8", "replace") for a in args if a)
         else:
-            cmd = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False).stdout
+            cmd = subprocess.run(
+                ["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
+            ).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
     first = os.path.basename(cmd.split(" ", 1)[0]) if cmd else ""
