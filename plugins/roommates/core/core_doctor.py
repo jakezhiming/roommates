@@ -31,7 +31,9 @@ def run_doctor(plugin: cp.Plugin, timeout: float) -> dict:
             stderr=subprocess.PIPE,
             stdin=subprocess.DEVNULL,
             text=True,
-            cwd=plugin.path,
+            # inherit the caller's directory, not the plugin's: some checks are about the project
+            # you run doctor in (prompt-lint measures what a session started there loads)
+            cwd=None,
             start_new_session=True,  # so a timeout can stop whatever it started too
         )
     except OSError as e:
