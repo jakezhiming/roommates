@@ -146,3 +146,35 @@ def test_node_too_old(env, tmp_path):
     env.config({"mcp_port": env.cdp_ports[1]})
     r = env.run("browser-mcp", "--install", env={"PATH": str(bindir)})
     assert r.returncode == 1 and "Node 22+ is needed, found 18.19.0" in r.stderr
+
+
+def ipv6_loopback() -> bool:
+    try:
+        with socket.socket(socket.AF_INET6) as s:
+            s.bind(("::1", 0))
+        return True
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not ipv6_loopback(), reason="no IPv6 loopback here")
+def test_a_server_listening_only_on_ipv6_loopback_counts(env, toolchain):
+    # A server bound to `localhost` listens on ::1 alone where localhost resolves to ::1 first.
+    import browserlib as bl
+
+    installed(toolchain["mcp_dir"])
+    with socket.socket(socket.AF_INET6) as s:
+        s.bind(("::1", env.cdp_ports[1]))
+        s.listen(1)
+        assert bl.port_answers("localhost", env.cdp_ports[1])
+        r = env.run("browser-mcp")
+        assert r.returncode == 1 and "is taken" in r.stderr
+        assert "answering on" in env.run("browser-mcp", "--status").stdout
+    assert not bl.port_answers("localhost", env.cdp_ports[1])
+
+
+def test_cdp_url_brackets_ipv6_hosts():
+    import browserlib as bl
+
+    assert bl.cdp_url(dict(bl.DEFAULTS)) == "http://127.0.0.1:9222"
+    assert bl.cdp_url(dict(bl.DEFAULTS, cdp_host="::1")) == "http://[::1]:9222"

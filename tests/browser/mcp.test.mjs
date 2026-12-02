@@ -6,11 +6,10 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync } from 'node:fs';
-import net from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import {
-  HERE, PLUGIN, PYTHON, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, rawPage, readLease, sleep,
+  HERE, PLUGIN, PYTHON, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, portOpen, rawPage, readLease, sleep,
   tempEnv, waitFor,
 } from './helpers.mjs';
 
@@ -41,11 +40,19 @@ describe('the real Playwright MCP over HTTP', { skip }, () => {
     const mcpPort = await freePort();
     E = tempEnv(chrome.port);
     appendFileSync(join(E.env.XDG_CONFIG_HOME, 'roommates', 'config.toml'), `mcp_port = ${mcpPort}\nmcp_dir = ${JSON.stringify(HERE)}\n`);
-    server = spawn(PYTHON, [join(PLUGIN, 'bin', 'browser-mcp'), '--no-install'], { env: E.env, stdio: ['ignore', 'ignore', 'pipe'] });
-    server.stderr.on('data', () => {}); // pw:api logging; drained so the pipe never fills
-    await waitFor(() => new Promise((r) => {
-      const s = net.connect(mcpPort, '127.0.0.1', () => { s.end(); r(true); }).on('error', () => r(false));
-    }), { timeout: 20000, what: 'the MCP server to listen' });
+    server = spawn(PYTHON, [join(PLUGIN, 'bin', 'browser-mcp'), '--no-install'], { env: E.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    // Keep the tail of its output (pw:api logging is chatty) for the error if it never listens.
+    let output = '';
+    const keep = (d) => { output = (output + d).slice(-4000); };
+    server.stdout.on('data', keep);
+    server.stderr.on('data', keep);
+    try {
+      // --host localhost binds 127.0.0.1 or ::1 depending on how the machine resolves localhost.
+      await waitFor(async () => server.exitCode === null ? portOpen(mcpPort) : Promise.reject(new Error(`browser-mcp exited with code ${server.exitCode}`)),
+        { timeout: 30000, what: 'the MCP server to listen' });
+    } catch (e) {
+      throw new Error(`${e.message}\nbrowser-mcp output:\n${output.trim() || '(empty)'}`);
+    }
     url = `http://localhost:${mcpPort}/mcp`;
 
     assert.equal(browserLock(E.env, A, 'lock', '--title', 'demo: checkout flow').code, 0);

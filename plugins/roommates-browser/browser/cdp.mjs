@@ -147,7 +147,7 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cmd = opts._[0];
   if (!cmd || opts.help || opts.h) { console.log(USAGE); return cmd ? 0 : 2; }
-  const base = String(opts.cdp || 'http://localhost:9222').replace(/\/$/, '');
+  const base = String(opts.cdp || 'http://127.0.0.1:9222').replace(/\/$/, '');
   let b;
   try {
     b = await connect(base);

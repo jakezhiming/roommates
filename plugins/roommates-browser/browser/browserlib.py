@@ -33,7 +33,7 @@ BIN_DIR = os.path.join(PLUGIN_ROOT, "bin")
 
 DEFAULTS = {
     "cdp_port": 9222,
-    "cdp_host": "localhost",
+    "cdp_host": "127.0.0.1",  # Chrome binds its debugging port to IPv4 loopback only
     "mcp_port": 18510,
     "chrome": "",
     "profile_dir": "",
@@ -95,7 +95,8 @@ def unknown_keys(cfg: dict) -> list:
 
 
 def cdp_url(s: dict) -> str:
-    return f"http://{s['cdp_host']}:{s['cdp_port']}"
+    host = s["cdp_host"]
+    return f"http://{'[' + host + ']' if ':' in host else host}:{s['cdp_port']}"
 
 
 def http_json(url: str, timeout: float = 2.0) -> dict | None:
@@ -120,14 +121,22 @@ def cdp_version(s: dict, timeout: float = 2.0) -> dict | None:
     return d
 
 
+LOOPBACK = ("localhost", "127.0.0.1", "::1")
+
+
 def port_answers(host: str, port: int, timeout: float = 1.0) -> bool:
+    """Does something accept connections on host:port? For a loopback name, try both 127.0.0.1
+    and ::1: `localhost` resolves to either first depending on the machine, and a server bound
+    to `localhost` listens on only one of them."""
     import socket
 
-    try:
-        with socket.create_connection((host, port), timeout=timeout):
-            return True
-    except OSError:
-        return False
+    for h in ("127.0.0.1", "::1") if host in LOOPBACK else (host,):
+        try:
+            with socket.create_connection((h, port), timeout=timeout):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 # ---------------------------------------------------------------------------------------------

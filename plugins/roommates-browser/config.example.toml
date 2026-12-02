@@ -3,7 +3,8 @@
 
 [browser]
 # cdp_port = 9222               # Chrome's remote-debugging port (browser-up opens it)
-# cdp_host = "localhost"        # where browser-lock and the MCP reach Chrome
+# cdp_host = "127.0.0.1"        # where browser-lock and the MCP reach Chrome (Chrome listens on
+#                               # IPv4 loopback; "localhost" can resolve to ::1 first)
 # mcp_port = 18510              # the shared MCP server's port. If you change it, also export
 #                               # ROOMMATES_BROWSER_MCP_PORT with the same value for Claude Code,
 #                               # since the plugin's .mcp.json reads that variable.
