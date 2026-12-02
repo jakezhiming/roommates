@@ -31,11 +31,11 @@ browser or the CLIs someone might want on their own.
 | Plugin | What it holds | Invasive? |
 |---|---|---|
 | `roommates` | `/roommates:setup` skill, `roommates` CLI (`doctor`, `config`, `link`, `services`), the shared library | no |
-| `roommates-browser` | shared Playwright MCP launcher, Chrome launcher, `browser-lock` CLI, in-page overlay (lock, pill, action cursor), the `browser` skill | adds an MCP server |
+| `roommates-browser` | shared Playwright MCP launcher (`browser-mcp`), Chrome launcher (`browser-up`), `browser-lock` CLI, in-page overlay (lock, pill, action cursor), the `browser` skill, a `SessionEnd` hook that frees the session's window | adds an MCP server and a `SessionEnd` hook |
 | `roommates-guards` | hooks: self-match guard, helper-model nudge, write guard, context nudge | hooks on every Bash/Agent call |
 | `roommates-memory` | hook: heavy-command guard; CLIs: `mem-watch`, `stop-idle-sessions`; earlyoom template | hook on every Bash call; optional user timers |
-| `roommates-dev` | CLIs: `dev-server`, `test-pg`, `pg-mcp`; the shared Postgres MCP launcher | no hooks |
-| `roommates-sessions` | CLIs: `session-digest`, `worktree-sweep`; skills: `handoff`, `pickup`, `to-worktree`, `to-checkout` | optional user timer |
+| `roommates-dev` | CLIs: `dev-server`, `test-pg`, `pg-mcp`; the shared Postgres MCP launcher; the `dev-servers` skill | no hooks |
+| `roommates-sessions` | CLIs: `session-digest`, `worktree-sweep`, `worktree-move`, `handoff-save`; skills: `handoff`, `pickup`, `to-worktree`, `to-checkout` | optional user timer |
 | `roommates-prompt-lint` | CLI: `prompt-budget`; skill: `prompt-lint` | no |
 
 Repo layout:
@@ -49,13 +49,22 @@ plugins/<name>/                     one folder per plugin (what Claude Code copi
   skills/<skill>/SKILL.md
   lib/roommates_common.py           vendored copy of common/ (see "Shared code")
   doctor.py                         this plugin's checks, run by `roommates doctor`
+  config.example.toml               the plugin's config keys, commented, with their defaults
+  services/*.json                   background jobs the core can install (see "Services")
+  core/, browser/, mem/, mcp/       the plugin's own modules, when bin/ and hooks/ share code
 common/roommates_common.py          the one source of truth for shared code
 tests/<plugin>/                     tests (kept out of the installed plugin)
 examples/demo-app/                  a small local web app used for demos, screenshots and e2e tests
 bench/                              scripts that produce every number quoted in the docs
-docs/guide/, docs/modules/          the guide and one page per module
-scripts/                            repo tooling: sync-common, check-links, record-demo
+docs/modules/                       one page per module
+scripts/                            repo tooling: check (everything CI runs), sync-common, check-links
 ```
+
+As built: code shared by a plugin's CLIs and hooks lives in one folder per plugin rather than in
+`lib/`, which stays a pure copy of `common/`: `core/` (the `roommates` CLI), `browser/` (the CDP
+client, init page and overlay), `mem/` (the memory model the hook and `mem-watch` share) and
+`mcp/` (the Postgres MCP launcher). The memory plugin also ships `system/` (the earlyoom
+template). There is no `docs/guide/` or demo recorder yet.
 
 ### Shared code
 
@@ -72,6 +81,26 @@ launchd agent must never point into it. `roommates link` writes small shims into
 (configurable) that resolve the plugin's current install path from Claude Code's
 `installed_plugins.json` at run time, falling back to the newest cached version. Services call the
 shims. Inside a session the plugin's own `bin/` is already on PATH.
+
+### Services
+
+As built: a plugin describes each background job in `services/*.json`, and only the core plugin
+turns them into systemd user units (Linux, WSL) or launchd agents (macOS); no plugin installs its
+own.
+
+```json
+{"name": "roommates-pg-mcp", "description": "...", "command": ["pg-mcp", "serve", "{name}"],
+ "kind": "daemon", "instances_from": "dev.databases", "platforms": ["linux", "wsl", "macos"]}
+```
+
+`kind` is `daemon` (kept running, restarted on failure) or `timer` (run every
+`interval_seconds`). `command[0]` names a CLI in the plugin's `bin/`; the unit runs its shim in
+`bin_dir`. `instances_from` names a config array of tables: the service runs once per entry,
+with `{name}` in `command` replaced by the entry's name, as a systemd template
+(`roommates-pg-mcp@app-dev.service`) or one launchd agent per entry
+(`dev.roommates.pg-mcp.app-dev`). Any other key is rejected, so a setting the core doesn't apply
+can't look as if it does. Nothing is installed unless the user names it
+(`roommates services install mem-watch`, or `--all`).
 
 ## Config
 
@@ -102,6 +131,7 @@ self-match-guard = true
 agent-model-nudge = true
 context-nudge = true
 heavy-cmd-guard = true
+browser-session-end = true # free the session's browser window when it ends
 write-guard = false        # opt-in; rules below
 
 [guards.agent_model]
@@ -126,7 +156,7 @@ max_parallel = 4
 watch_ports = [3000, 5173, 8000, 8080]
 
 [dev.test_pg]
-image = "postgres:17"
+image = "postgres:17-alpine"
 port_min = 55400
 port_max = 55499
 
@@ -137,7 +167,7 @@ url_env = "APP_DEV_DATABASE_URL"   # looked up in secrets.env
 access = "restricted"              # restricted (read-only) | unrestricted
 
 [sessions]
-worktree_roots = ["~/code"]
+worktree_roots = []        # e.g. ["~/code"]; empty: the sweep does nothing
 sweep_min_age_minutes = 60
 
 [prompt_lint]
@@ -146,6 +176,12 @@ description_max_chars = 450
 
 Per-project settings (a migration command for `test-pg`, dev-server defaults) go in
 `.roommates.toml` at the repo root, so they travel with the repo.
+
+As built: each plugin lists every key it reads, commented and with its default, in its own
+`config.example.toml`; `roommates config init` stitches them into one file and
+`roommates config validate` checks a file against them. The block above is a sample, not the
+full list. `worktree_roots` defaults to empty rather than `~/code`, so the sweep never touches a
+folder you didn't name.
 
 ## Kill switches and failure modes
 
@@ -170,6 +206,12 @@ A lease is live while that exact process (pid plus start time, so pid reuse cann
 running. Any command that takes a lease first sweeps dead ones, so a crashed session's window,
 server or database is cleaned up by the next session that needs one. A `SessionEnd` hook releases
 leases on a clean exit. Writes use a lock file plus write-to-temp-and-rename.
+
+As built: only the browser has a `SessionEnd` hook (`browser-session-end`, which closes the
+session's window); the other leases rely on the sweep. A dev server's lease belongs to the
+server process rather than the session: if its runner is killed, the server stays up and stays
+listed, until someone stops it (`dev-server stop --cwd` before removing a worktree). Test
+databases are also removed after `max_age_hours`.
 
 ## Module designs
 
@@ -197,19 +239,25 @@ human watching**:
    it. The page learns its own window's state through a binding the init page exposes from the MCP
    process, which maps the page to its window and the window to a lease. The hard part is letting
    Playwright's input through while blocking the human's, since both arrive as trusted events;
-   the builder settles it by experiment (see "Risks").
+   the builder settles it by experiment (see "Risks"). As built: option (b). The init page wraps
+   Playwright's input methods, and each wrapped call holds a short **pass** that lifts the shield
+   on that page for the call's length; without the wrapper the lock is drawn but blocks nothing.
 4. **Narration.** `browser-lock say "Checking the cart total"` shows the step under the session's
    title in its pill, so a human glancing at five windows sees what each is doing.
 5. **An action cursor** that shows where the agent clicks: an orange arrow that glides to each
    point, a ring on each press, an outline on a field that gets filled. It tells the agent's
    input from the human's by timing (a real mouse sends a stream of moves milliseconds apart;
    automation sends one move and presses at the same point) and only draws while the window is
-   locked. It never delays an action.
+   locked. It never delays an action. As built: it draws input inside a pass, which is the
+   agent's for sure; the timing heuristic is only the fallback when the wrapper isn't loaded.
 6. **Driving rules** in the `browser` skill: lock and select your own tab before anything else;
    never select another session's tab; wait for a condition, never a fixed sleep; short action
    timeouts in code; one Playwright driver per session.
 7. **A Chrome launcher** for Linux, macOS, and WSL2 (Windows Chrome, started through
    `powershell.exe`), with the flags that stop Chrome freezing covered or background windows.
+
+As built, the browser plugin needs Node 22 or newer: `browser-lock`'s CDP client uses Node's
+built-in `WebSocket`, which Python's stdlib lacks and Node only ships from 22.
 
 ### Guards (`roommates-guards`)
 
@@ -235,7 +283,7 @@ human watching**:
   lower one, and terminates the biggest agent-started job when RAM is nearly gone. Notifications
   through `notify-send`, `osascript` or a WSL toast.
 - **stop-idle-sessions**: stops idle Claude Code processes to give back memory; the chats stay
-  resumable.
+  resumable. As built it is also an optional timer (every 30 minutes).
 - **earlyoom template** (Linux only, manual install, needs sudo): prefers killing build and test
   processes, avoids the session processes.
 - Thresholds scale with total RAM unless set.
@@ -255,12 +303,13 @@ human watching**:
 
 - **session-digest**: a short, budgeted digest of another session from its transcript (last
   compaction summary, the turns after it without tool output, files edited, PRs, worktree state).
-- **pickup** / **handoff** skills. Handoff writes the prompt to a file, prints it, and copies it
-  to the clipboard where it can; the desktop app's task chip is used only when present.
+- **pickup** / **handoff** skills. Handoff writes the prompt to a file (`handoff-save`), prints
+  it, and copies it to the clipboard where it can; the desktop app's task chip is used only when
+  present.
 - **worktree-sweep** (timer): removes agent worktrees that can no longer lose anything (clean,
   pushed, unused, quiet), never with `--force`.
 - **to-worktree** / **to-checkout** skills: move uncommitted work between the main checkout and a
-  worktree.
+  worktree, through the `worktree-move` CLI.
 
 ### Prompt lint (`roommates-prompt-lint`)
 
@@ -345,6 +394,10 @@ clean up after crashed sessions; and the budget check on what every session load
    Playwright `click` reports success but never reaches the page, and `press` is dropped too
    (only `fill`, which inserts text, got through). So (a) blocks the agent as well; it is out.
    The overlay goes with (b), with (c) as the fallback when the wrapper is not loaded.
+   As built: (c) turned out to be a fallback for the cursor only. Playwright checks the hit
+   target with `elementsFromPoint` before it sends any event, so timing can't lower the shield in
+   time; without the wrapper the lock is visual only rather than blocking the agent. The evidence
+   is in `docs/modules/browser.md`.
 2. **Plugin `bin/` on PATH** is documented for the Bash tool while a plugin is enabled, but
    `${CLAUDE_PLUGIN_ROOT}` is not exported there and it changes on every update. `doctor` checks
    PATH and `link` is the fallback for anything outside a session (services, your own terminal).
@@ -356,3 +409,9 @@ clean up after crashed sessions; and the budget check on what every session load
 - TOML config with a stdlib fallback parser, because Python 3.9 has no `tomllib`.
 - All CLIs in Python (stdlib), except where a shell one-liner is clearer; any bash is 3.2-safe.
 - The write guard is opt-in and ships without rules that name any real host.
+- Background jobs are data (`services/*.json`) rendered by the core, so one tested code path
+  writes every unit; a spec key the core doesn't know is an error, not ignored.
+- launchd labels are `dev.roommates.<service without its roommates- prefix>`, so a label never
+  says roommates twice.
+- The Postgres MCP service sets no OOM priority: systemd already runs user units at a higher
+  OOM score adjustment than the one the draft asked for, and launchd has no equivalent.
