@@ -1,0 +1,82 @@
+# roommates-guards settings. Every key is optional; the values shown are the defaults.
+
+[hooks]
+# self-match-guard = true    # deny pgrep -f / pkill -f patterns that match their own shell
+# agent-model-nudge = true   # ask read-only helpers to run on the cheaper model
+# context-nudge = true       # remind about handoffs once the context grows large
+# write-guard = false        # opt-in: ask or deny on commands that match your rules below
+
+[guards.agent_model]
+# Model family names counted as expensive (matched as substrings, case-insensitive).
+# expensive_models = ["opus", "fable"]
+# The model the nudge asks for.
+# cheap_model = "sonnet"
+# Resending the same call within this many minutes lets it through.
+# window_minutes = 30
+# Helper types that inherit the session's model ("" = no subagent_type given).
+# gated_types = ["general-purpose", ""]
+# A description needs one of these to count as read-only (endings s/es/ed/d/ing are added).
+# read_words = ["check", "read", "audit", "sweep", "research", "label", "summarise", "summarize",
+#   "summary", "verify", "verified", "investigate", "inspect", "trace", "survey", "compare",
+#   "measure", "count", "look up", "lookup", "find", "search", "scan", "list", "query", "queries",
+#   "study", "explore", "map"]
+# ...and these mark it as writing work (setting either list replaces the default list).
+# write_words = ["fix", "implement", "add", "build", "write", "writing", "edit", "refactor",
+#   "migrate", "port", "create", "remove", "delete", "rename", "update", "change", "patch",
+#   "rewrite", "apply", "address", "commit", "deploy", "ship", "release"]
+
+[guards.context]
+# First nudge when the main thread's context reaches this many tokens...
+# first_tokens = 250000
+# ...then again every this many tokens more.
+# step_tokens = 100000
+
+# Write guard rules (only used with `[hooks] write-guard = true`). None ship active.
+# Each rule: `match` is a Python regex over the command text (heredoc bodies and files fed to
+# stdin included); optional `unless` exempts a command that also matches it; `decision` is
+# "ask" (put it in front of you) or "deny" (block it, with `reason` shown to the agent).
+# Deny beats ask. Use '(?i)' at the start of a regex for case-insensitive matching.
+# Replace the placeholder names (prod-db.example.com, prod-cluster) with yours.
+#
+# [[guards.write.rules]]
+# match = '\bgit\s+push\b[^;&|\n]*\b(main|master)\b'
+# decision = "ask"
+# reason = "pushes to the default branch"
+#
+# [[guards.write.rules]]
+# match = '\bgit\s+push\b[^;&|\n]*(\s--force\b|\s-f\b)'
+# unless = '--force-with-lease'
+# decision = "ask"
+# reason = "force-pushes"
+#
+# [[guards.write.rules]]
+# match = '\bkubectl\b[^;&|\n]*\b(apply|delete|patch|edit|replace|scale|rollout|set|drain|cordon)\b'
+# unless = '--context[= ]\S+'
+# decision = "ask"
+# reason = "changes a Kubernetes cluster without naming the context"
+#
+# [[guards.write.rules]]
+# match = '\bkubectl\b[^;&|\n]*--context[= ]prod-cluster\b[^;&|\n]*\b(apply|delete|patch|edit|replace|scale|rollout|set)\b'
+# decision = "ask"
+# reason = "changes the production cluster"
+#
+# [[guards.write.rules]]
+# match = '\bterraform\s+(apply|destroy|import|state\s+(rm|mv|push))\b'
+# decision = "ask"
+# reason = "changes real infrastructure"
+#
+# [[guards.write.rules]]
+# match = '(?is)^(?=.*\bpsql\b)(?=.*prod-db\.example\.com)(?=.*\b(drop\s+(table|database|schema)|truncate)\b)'
+# decision = "deny"
+# reason = "drops or truncates tables on the production database; run it yourself if you mean it"
+#
+# [[guards.write.rules]]
+# match = '\bnpm\s+publish\b'
+# unless = '--dry-run'
+# decision = "ask"
+# reason = "publishes a package"
+#
+# [[guards.write.rules]]
+# match = '\bgh\s+pr\s+merge\b'
+# decision = "ask"
+# reason = "merges a pull request"

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""PreToolUse hook (Bash, Monitor): the fail-closed wrapper around the write rules.
+
+Off by default (`[hooks] write-guard = true` turns it on). The rules engine (write_rules.py)
+runs in a child process with a time budget; a crash, a syntax error, a bad rule or a run past
+the budget answers `ask` instead of letting the command through. Claude Code treats a crashed
+or timed-out hook as a non-blocking error and runs the command anyway, so hooks.json runs this
+file as `python3 write_guard.py || exit 2`: if even this wrapper breaks, the command is blocked.
+
+Keep this file tiny and stdlib-only: it must not import the shared library or the rules, so a
+bug in either still ends in `ask`. `ROOMMATES_DISABLE=write-guard` turns it off cleanly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+NAME = "write-guard"
+BUDGET_S = 8  # under the 10 s timeout hooks.json gives this hook
+HERE = os.path.dirname(os.path.realpath(__file__))
+BY_HAND = "Confirm it by hand."
+ENABLED_LINE = re.compile(r"""^[ \t]*(?:hooks\.)?["']?write-guard["']?[ \t]*=[ \t]*true\b""", re.M)
+
+
+def ask(reason: str) -> None:
+    out = {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": reason}
+    sys.stdout.write(json.dumps({"hookSpecificOutput": out}) + "\n")
+
+
+def config_file() -> str:
+    """Same lookup as roommates_common.config_path(), repeated here so this file stands alone."""
+    if os.environ.get("ROOMMATES_CONFIG"):
+        return os.path.abspath(os.path.expandvars(os.path.expanduser(os.environ["ROOMMATES_CONFIG"])))
+    base = os.environ.get("XDG_CONFIG_HOME", "")
+    base = base if os.path.isabs(base) else os.path.expanduser("~/.config")
+    return os.path.join(base, "roommates", "config.toml")
+
+
+def may_be_enabled(text: str) -> bool:
+    """A cheap textual pre-check: could this config turn the guard on? The rules engine makes
+    the real decision; this only spares a second Python process when the guard is plainly off
+    (and still works when the config file has a syntax error)."""
+    return ENABLED_LINE.search(text) is not None
+
+
+def main() -> None:
+    off = {x.strip() for x in os.environ.get("ROOMMATES_DISABLE", "").split(",") if x.strip()}
+    if "all" in off or NAME in off:
+        return
+    try:
+        with open(config_file(), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except FileNotFoundError:
+        return  # no config: every hook at its default, and this one is off by default
+    if not may_be_enabled(text):
+        return
+    event = sys.stdin.read()
+    try:
+        r = subprocess.run(
+            [sys.executable, os.path.join(HERE, "write_rules.py")],
+            input=event,
+            capture_output=True,
+            text=True,
+            timeout=BUDGET_S,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        ask(f"roommates write guard: the rules took over {BUDGET_S}s, so this command was not checked. Confirm it by hand.")
+        return
+    if r.returncode != 0:
+        last = (r.stderr.strip().splitlines() or ["no error output"])[-1][:300]
+        ask(f"roommates write guard: the rules engine failed (exit {r.returncode}: {last}), so this command was not checked. {BY_HAND}")
+        return
+    out = r.stdout.strip()
+    if not out:
+        return
+    try:
+        decision = json.loads(out)["hookSpecificOutput"]["permissionDecision"]
+    except (ValueError, KeyError, TypeError):
+        decision = None
+    if decision not in ("ask", "deny"):
+        ask("roommates write guard: the rules engine gave an answer it shouldn't, so this command was not checked. Confirm it by hand.")
+        return
+    sys.stdout.write(out + "\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException as e:  # noqa: BLE001 - fail towards asking, never towards running
+        if isinstance(e, SystemExit) and not e.code:
+            raise
+        ask(f"roommates write guard error ({type(e).__name__}: {e}); confirm this command by hand.")
+    sys.exit(0)
