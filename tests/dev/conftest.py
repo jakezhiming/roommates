@@ -169,7 +169,7 @@ def servers(denv):
         if cmd is None:
             cmd = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
         env = dict(denv)
-        if session:
+        if session is not None:
             env["CLAUDE_CODE_SESSION_ID"] = session
         argv = [sys.executable, os.path.join(BIN, "dev-server"), "run", name]
         if port is not None:

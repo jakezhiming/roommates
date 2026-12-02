@@ -48,6 +48,9 @@ examples:
   test-pg ls
   test-pg stop
 
+Outside Claude Code, `test-pg stop` needs --name N or --all: every plain terminal shares one
+session key, so a bare stop could remove a database another terminal is using.
+
 The migration command runs from the project root with DATABASE_URL, PGHOST, PGPORT, PGUSER,
 PGPASSWORD and PGDATABASE set, so the current branch's migrations are what gets applied.
 Containers older than max_age_hours, and those of sessions that have ended, are removed on every
@@ -56,7 +59,7 @@ start. Set ROOMMATES_TEST_PG_ENGINE to a docker-compatible binary to override th
 exit codes:
   0  ok
   1  error (no engine, container did not become ready, migration failed, not running)
-  2  usage error
+  2  usage error, or a bare `stop` outside a Claude Code session
 """
 
 
@@ -398,6 +401,17 @@ def cmd_ls(args: argparse.Namespace, cfg: dict) -> int:
     return 0
 
 
+def refuse_bare_stop(eng: Engine) -> int:
+    """Outside Claude Code every terminal shares one session key, so a bare `stop` could remove
+    a database another terminal is using. List the candidates and ask for a name."""
+    outside = [c["name"] for c in eng.containers() if not label(c, "session")]
+    say("not in a Claude Code session, so a bare `stop` can't tell this terminal's database from others'.")
+    if outside:
+        sys.stderr.write("Containers started outside a session:\n" + "".join(f"  {n}\n" for n in outside))
+    sys.stderr.write("Use --name N (the part after roommates-test-pg-), or --all.\n")
+    return 2
+
+
 def cmd_stop(args: argparse.Namespace, cfg: dict) -> int:
     s = settings(cfg)
     if args.all and args.name:
@@ -406,6 +420,8 @@ def cmd_stop(args: argparse.Namespace, cfg: dict) -> int:
     leases = rc.Leases("test-pg")
     if args.all:
         targets = [c["name"] for c in eng.containers()]
+    elif not args.name and not rc.session_id():
+        return refuse_bare_stop(eng)
     else:
         name = container_name(args.name or rc.session_key())
         targets = [name] if find(eng, name) else []
