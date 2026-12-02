@@ -48,6 +48,7 @@ def test_configured_roots_and_transcripts(tmp_path):
         ("[sessions]\ndigest_max_chars = 5\n", "digest_max_chars"),
         ('[sessions]\nworktree_dir = "/abs"\n', "worktree_dir"),
         ("[sessions]\nsweep_min_age_minutes = -1\n", "sweep_min_age_minutes"),
+        ('[sessions]\nmove_skip_ignored = ["a/b"]\n', "move_skip_ignored"),
         ("[sessions\n", "config.toml"),
     ],
 )

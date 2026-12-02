@@ -3,6 +3,7 @@ files, path filters, refusals, and that the shared stash is never touched."""
 
 import importlib.util
 import os
+import pathlib
 
 import pytest
 
@@ -255,3 +256,88 @@ def test_out_moves_a_staged_rename(repo):
     assert (wt / "DOCS.md").read_text() == "demo app\n" and not (wt / "README.md").exists()
     assert (repo / "README.md").exists() and not (repo / "DOCS.md").exists()
     assert status(repo) == ""
+
+
+def ignoring_repo(repo):
+    """The repo with a committed .gitignore, as most real ones have."""
+    (repo / ".gitignore").write_text(".env.local\n*.log\ncerts/\nnode_modules/\ndist/\n.claude/\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore")
+    return repo
+
+
+def backup_of(r):
+    return [x.split("backup: ", 1)[1] for x in r.stdout.splitlines() if x.startswith("backup: ")][0]
+
+
+def test_back_brings_ignored_files_and_leaves_rebuildable_dirs(repo):
+    """A .env.local made in the worktree used to vanish with `git worktree remove --force`."""
+    wt = made_worktree(ignoring_repo(repo), "ign")
+    (wt / ".env.local").write_text("API_KEY=dev\n")
+    (wt / "certs").mkdir()
+    (wt / "certs" / "dev.pem").write_text("cert\n")
+    (wt / "debug.log").write_text("log\n")
+    (wt / "node_modules" / "pkg").mkdir(parents=True)
+    (wt / "node_modules" / "pkg" / "index.js").write_text("x\n")
+    (wt / "dist").mkdir()
+    (wt / "dist" / "app.js").write_text("built\n")
+    dry = move(repo, "back", "ign", "--dry-run")
+    assert dry.returncode == 0, dry.stderr
+    assert "    .env.local (ignored)" in dry.stdout and "    certs/dev.pem (ignored)" in dry.stdout
+    assert "left behind, removed with the worktree" in dry.stdout and "dist/, node_modules/" in dry.stdout
+    assert not (repo / ".env.local").exists()
+    r = move(repo, "back", "ign")
+    assert r.returncode == 0, r.stderr
+    assert (repo / ".env.local").read_text() == "API_KEY=dev\n"
+    assert (repo / "certs" / "dev.pem").read_text() == "cert\n" and (repo / "debug.log").exists()
+    assert not (repo / "node_modules").exists() and not (repo / "dist").exists()
+    assert not wt.exists()
+    b = backup_of(r)
+    assert pathlib.Path(b, "ignored", ".env.local").read_text() == "API_KEY=dev\n"
+
+
+def test_back_refuses_an_ignored_file_that_differs_unless_dropped(repo):
+    wt = made_worktree(ignoring_repo(repo), "ign2")
+    (repo / ".env.local").write_text("API_KEY=main\n")
+    (wt / ".env.local").write_text("API_KEY=worktree\n")
+    r = move(repo, "back", "ign2")
+    assert r.returncode == 1 and ".env.local" in r.stderr and "--drop-ignored" in r.stderr
+    assert status(repo) == "" and wt.exists()
+    r = move(repo, "back", "ign2", "--drop-ignored")
+    assert r.returncode == 0, r.stderr
+    assert "    .env.local (ignored, to the backup only)" in r.stdout
+    assert (repo / ".env.local").read_text() == "API_KEY=main\n"
+    assert pathlib.Path(backup_of(r), "ignored", ".env.local").read_text() == "API_KEY=worktree\n"
+
+
+def test_back_skips_an_ignored_file_the_main_checkout_already_has(repo):
+    wt = made_worktree(ignoring_repo(repo), "ign3")
+    for d in (repo, wt):
+        (d / ".env.local").write_text("same\n")
+    r = move(repo, "back", "ign3")
+    assert r.returncode == 0, r.stderr
+    assert "(ignored" not in r.stdout
+
+
+def test_back_with_only_an_ignored_file_brings_it(repo):
+    wt = repo / ".claude" / "worktrees" / "env-only"
+    git(ignoring_repo(repo), "worktree", "add", "-q", "-b", "feat/env-only", str(wt), "HEAD")
+    (wt / ".env.local").write_text("only this\n")
+    r = move(repo, "back", "env-only")
+    assert r.returncode == 0, r.stderr
+    assert (repo / ".env.local").read_text() == "only this\n" and not wt.exists()
+
+
+def test_back_skip_list_comes_from_config(repo):
+    h.write_config('[sessions]\nmove_skip_ignored = ["certs"]\n')
+    wt = made_worktree(ignoring_repo(repo), "ign4")
+    (wt / "certs").mkdir()
+    (wt / "certs" / "dev.pem").write_text("cert\n")
+    (wt / "dist").mkdir()
+    (wt / "dist" / "app.js").write_text("built\n")
+    r = move(repo, "back", "ign4", "--keep-worktree")
+    assert r.returncode == 0, r.stderr
+    assert not (repo / "certs").exists() and (repo / "dist" / "app.js").exists()
+    h.write_config('[sessions]\nmove_skip_ignored = "node_modules"\n')
+    r = move(repo, "back", "ign4", "--dry-run")
+    assert r.returncode == 1 and "move_skip_ignored" in r.stderr
