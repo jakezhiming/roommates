@@ -439,6 +439,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"  log {log_path}")
         return 0
 
+    # Catch signals before the server exists, so a stop request can't slip in between.
+    got: list = []
+
+    def on_signal(signum: int, _frame: object) -> None:
+        got.append(signum)
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, on_signal)
+
     log_fh = open(log_path, "wb")  # noqa: SIM115 - handed to the child, closed below
     log_fh.write(f"# dev-server {args.name}: {shlex.join(cmd)} (cwd {cwd})\n".encode())
     log_fh.flush()
@@ -472,19 +481,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"dev-server: log {log_path}", flush=True)
     if overrides:
         print(f"dev-server: env {' '.join(f'{k}={v}' for k, v in sorted(overrides.items()))}", flush=True)
-    return follow(args.name, child, log_path, key, reg, grace_seconds(cfg))
+    return follow(args.name, child, log_path, key, reg, grace_seconds(cfg), got)
 
 
-def follow(name: str, child: subprocess.Popen, log_path: str, key: str, reg: rc.Leases, grace: float) -> int:
-    """Echo the log until the server exits; forward SIGTERM/SIGINT/SIGHUP to its group. The
-    server writes to the log file itself, so it keeps running if this process dies."""
-    got = []
-
-    def on_signal(signum: int, _frame: object) -> None:
-        got.append(signum)
-
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(s, on_signal)
+def follow(name: str, child: subprocess.Popen, log_path: str, key: str, reg: rc.Leases, grace: float, got: list) -> int:
+    """Echo the log until the server exits; on SIGTERM/SIGINT/SIGHUP (collected in `got`), stop
+    its group. The server writes to the log file itself, so it keeps running if this process
+    dies. When the server's main process exits, whatever it left in its group is stopped too."""
     out = getattr(sys.stdout, "buffer", None)
     stopping = False
     try:
@@ -512,7 +515,7 @@ def follow(name: str, child: subprocess.Popen, log_path: str, key: str, reg: rc.
                 if not chunk:
                     time.sleep(0.2)
     finally:
-        if child.poll() is None and group_alive(child.pid):
+        if group_alive(child.pid):
             stop_entry({"pid": child.pid, "pgid": child.pid, "pid_start": rc.proc_start(child.pid)}, grace, child)
         with reg.locked():
             reg.remove(key)
