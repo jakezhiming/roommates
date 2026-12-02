@@ -4,11 +4,13 @@ Node and npm are played by small scripts, so nothing is downloaded and no server
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import socket
 import stat
 import sys
+import threading
 
 import pytest
 
@@ -50,6 +52,35 @@ def installed(mcp_dir, version=PIN):
     d = mcp_dir / "node_modules" / "@playwright" / "mcp"
     d.mkdir(parents=True, exist_ok=True)
     (d / "package.json").write_text(json.dumps({"version": version}))
+
+
+@contextlib.contextmanager
+def listening(host: str, port: int):
+    """A server on host:port that accepts and closes every connection, like a real one. (A bare
+    listen() that never accepts fills its queue: macOS then refuses further connections, so a
+    second probe from another process reads the port as free.)"""
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    with socket.socket(family) as s:
+        s.bind((host, port))
+        s.listen(16)
+        s.settimeout(0.1)
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                try:
+                    conn, _ = s.accept()
+                    conn.close()
+                except OSError:
+                    continue
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            t.join(2)
 
 
 def test_help(env):
@@ -120,9 +151,7 @@ def test_no_install_refuses_a_missing_or_wrong_version(env, toolchain):
 
 def test_a_taken_port_is_refused(env, toolchain):
     installed(toolchain["mcp_dir"])
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", env.cdp_ports[1]))
-        s.listen(1)
+    with listening("127.0.0.1", env.cdp_ports[1]):
         r = env.run("browser-mcp")
     assert r.returncode == 1 and f"port {env.cdp_ports[1]} is taken" in r.stderr
     assert not toolchain["record"].exists()
@@ -132,9 +161,7 @@ def test_status(env, toolchain):
     r = env.run("browser-mcp", "--status")
     assert r.returncode == 1 and "installed: no" in r.stdout and "not answering" in r.stdout
     installed(toolchain["mcp_dir"])
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", env.cdp_ports[1]))
-        s.listen(1)
+    with listening("127.0.0.1", env.cdp_ports[1]):
         r = env.run("browser-mcp", "--status")
     assert r.returncode == 0 and f"@playwright/mcp {PIN}" in r.stdout and "answering on" in r.stdout
 
@@ -163,9 +190,7 @@ def test_a_server_listening_only_on_ipv6_loopback_counts(env, toolchain):
     import browserlib as bl
 
     installed(toolchain["mcp_dir"])
-    with socket.socket(socket.AF_INET6) as s:
-        s.bind(("::1", env.cdp_ports[1]))
-        s.listen(1)
+    with listening("::1", env.cdp_ports[1]):
         assert bl.port_answers("localhost", env.cdp_ports[1])
         r = env.run("browser-mcp")
         assert r.returncode == 1 and "is taken" in r.stderr
