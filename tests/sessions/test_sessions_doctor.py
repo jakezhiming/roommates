@@ -68,3 +68,27 @@ def test_unknown_key_warns():
 def test_missing_root_warns(tmp_path):
     h.write_config(f'[sessions]\nworktree_roots = ["{tmp_path / "nope"}"]\n')
     assert lines(doctor().stdout)["worktree-roots"][0] == "warn"
+
+
+def _doctor_module():
+    spec = importlib.util.spec_from_file_location("sessions_doctor_under_test", DOCTOR)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize(
+    "listing,loaded",
+    [
+        ("PID\tStatus\tLabel\n-\t0\tdev.roommates.worktree-sweep", True),
+        ("PID\tStatus\tLabel\n-\t0\tdev.roommates.worktree-sweep.old", False),
+        ("PID\tStatus\tLabel\n-\t0\tdev.roommates.mem-watch", False),
+    ],
+)
+def test_sweep_timer_on_macos_uses_the_core_launchd_label(monkeypatch, listing, loaded):
+    d = _doctor_module()
+    monkeypatch.setattr(d.rc, "platform_name", lambda: "macos")
+    monkeypatch.setattr(d.rc, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(d, "_run", lambda cmd, timeout=2: (0, listing))
+    level, _, detail = d.check_timer()
+    assert level == "ok" and ("is loaded" in detail) == loaded

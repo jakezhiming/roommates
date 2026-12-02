@@ -8,6 +8,7 @@ files through the same loader `roommates services` uses.
 from __future__ import annotations
 
 import glob
+import importlib.util
 import os
 
 import core_plugins as cp
@@ -72,6 +73,18 @@ def test_pg_mcp_launchd_labels(env, real, monkeypatch):
         "dev.roommates.pg-mcp.app-dev.plist",
         "dev.roommates.pg-mcp.app-test.plist",
     ]
+
+
+def test_sessions_doctor_looks_for_the_names_the_core_gives(env, real):
+    """roommates-sessions' doctor checks the sweep timer by unit name and launchd label."""
+    path = os.path.join(PLUGINS_DIR, "roommates-sessions", "doctor.py")
+    spec = importlib.util.spec_from_file_location("sessions_doctor_for_core", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    services, _ = cs.load(real)
+    sweep = cs.select(services, ["worktree-sweep"])[0]
+    assert cs.systemd_targets(sweep, []) == [mod.TIMER + ".timer"]
+    assert cs.launchd_label(sweep.name) == mod.LAUNCHD_LABEL
 
 
 def test_every_real_service_renders(env, real):

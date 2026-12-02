@@ -16,7 +16,8 @@ HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
 import roommates_common as rc  # noqa: E402
 
-TIMER = "roommates-worktree-sweep"
+TIMER = "roommates-worktree-sweep"  # the systemd unit name
+LAUNCHD_LABEL = "dev.roommates.worktree-sweep"  # the launchd label `roommates services install` gives it
 MIN_GIT = (2, 17)  # `git worktree remove`
 
 
@@ -101,7 +102,7 @@ def check_clipboard() -> tuple:
 
 
 def check_transcripts() -> tuple:
-    cdir = rc.expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+    cdir = rc.claude_config_dir()
     found = glob.glob(os.path.join(cdir, "projects", "*", "*.jsonl"))
     if not found:
         return "warn", "transcripts", f"none under {cdir}/projects; session-digest has nothing to read (set CLAUDE_CONFIG_DIR?)"
@@ -120,8 +121,8 @@ def check_timer() -> tuple:
         return "warn", "sweep-timer", f"{TIMER}.timer is installed but {active or 'not active'}"
     if p == "macos" and rc.which("launchctl"):
         code, out = _run(["launchctl", "list"])
-        if code == 0 and TIMER in out:
-            return "ok", "sweep-timer", f"launchd agent {TIMER} is loaded"
+        if code == 0 and re.search(r"\s" + re.escape(LAUNCHD_LABEL) + r"$", out, re.M):
+            return "ok", "sweep-timer", f"launchd agent {LAUNCHD_LABEL} is loaded"
         return "ok", "sweep-timer", "not loaded (optional: `roommates services install worktree-sweep`)"
     return "ok", "sweep-timer", "no service manager found; run worktree-sweep by hand"
 
