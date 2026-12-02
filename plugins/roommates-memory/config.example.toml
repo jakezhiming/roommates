@@ -1,0 +1,60 @@
+# roommates-memory: every key is optional; the values shown are the defaults.
+
+[hooks]
+heavy-cmd-guard = true          # the PreToolUse Bash hook; ROOMMATES_DISABLE=heavy-cmd-guard also turns it off
+
+[memory]
+# Thresholds in GB, or "auto" to scale with total RAM (fraction, minimum, maximum):
+#   floor_gb  15%, 1.5, 6.0   a heavy command must leave this much RAM available after its cost
+#   warn_gb   20%, 2.0, 8.0   mem-watch notifies under this headroom (RAM available + free swap)
+#   reap_gb   12%, 1.5, 6.0   mem-watch stops idle sessions under this headroom
+#   kill_gb    6%, 1.0, 2.5   mem-watch stops the biggest agent job under this much RAM (swap ignored)
+# On 16 GB that is 2.4 / 3.2 / 1.9 / 1.0; on 32 GB 4.8 / 6.4 / 3.8 / 1.9.
+floor_gb = "auto"
+warn_gb = "auto"
+reap_gb = "auto"
+kill_gb = "auto"
+
+# heavy-cmd-guard
+cap_workers = true              # add --maxWorkers to uncapped jest/vitest runs
+jest_max_workers = 4            # the cap it adds (vitest too)
+deny_fanout = true              # deny one command that starts more than max_parallel interpreters
+max_parallel = 4
+hold_heavy = true               # hold heavy commands until RAM allows, and book their memory
+wait_seconds = 100              # how long to hold before denying; keep under the hook timeout (120)
+poll_seconds = 3
+booking_max_seconds = 600       # no booking lasts longer than this
+booking_grace_seconds = 5       # a booking counts while its Bash tool shell may not have started yet
+
+# mem-watch
+kill_min_job_gb = 1.0           # never stop an agent job smaller than this
+notify_every_minutes = 10       # at most one "memory low" notification per this many minutes
+pressure_idle_minutes = 10      # under reap_gb, sessions idle this long may be stopped
+
+# stop-idle-sessions (its timer)
+idle_minutes = 60
+
+# What a heavy command is expected to use, in GB. Built-in rules: js-tests (0.5 + js-test-worker
+# per worker), pytest, e2e (playwright test, cypress run), typecheck (tsc, tsgo, mypy, pyright,
+# `npm run typecheck`), build (next/vite build, cargo, go, docker build, `npm run build`),
+# dev-server (next dev, vite, `npm run dev`, `dev-server run`), test-script (`npm test` that
+# isn't jest or vitest).
+[memory.costs]
+js-test-worker = 0.4
+pytest = 1.5
+e2e = 2.5
+typecheck = 2.5
+build = 4.0
+dev-server = 3.0
+test-script = 2.0
+# js-tests = 2.0                # a flat cost instead of the per-worker one
+
+# Your own heavy commands, checked before the built-in rules. `match` is a Python regex searched
+# in each simple command after wrappers (env, timeout, npx, uv run...) are stripped.
+# `server = true` keeps the booking for hold_seconds even after the Bash tool shell exits.
+# [[memory.heavy]]
+# name = "make-e2e"
+# match = '^make\s+e2e\b'
+# cost_gb = 3.0
+# hold_seconds = 600
+# server = false
