@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Move uncommitted work between a repo's main checkout and a worktree, without losing any.
+
+  worktree-move out SLUG [PATH...]   move changes from the main checkout into a new worktree
+  worktree-move back [SLUG|DIR]      bring a worktree's work back to the main checkout, remove it
+
+out: creates `<repo>/.claude/worktrees/SLUG` on a new branch `<type>/SLUG` (from the main
+checkout's HEAD, or --base REF), copies the uncommitted changes there (all of them, or only
+PATHs), checks the copy, and only then reverts those paths in the main checkout.
+
+back: takes the worktree's commits since it split from the main checkout's HEAD plus its
+uncommitted and untracked files, applies them to the main checkout as uncommitted changes,
+checks them, and removes the worktree (`--keep-worktree` to keep it). The branch is kept.
+
+Both directions refuse, before changing anything, when the destination has its own changes in
+any of the paths, or when the patch doesn't apply. Tracked changes travel as a binary git patch
+and untracked files are copied, so the shared `git stash` (which parallel sessions also use) is
+never touched. A backup of what moved (patch plus untracked files) is kept for 14 days under
+~/.local/state/roommates/worktree-move/. Changes arrive unstaged. Untracked `node_modules`
+symlinks are left behind.
+
+Options:
+  -C DIR            run as if started in DIR (any directory inside the repo)
+  --type TYPE       branch prefix for `out` (default: feat), giving TYPE/SLUG
+  --branch NAME     full branch name for `out` instead of TYPE/SLUG
+  --base REF        start the worktree from REF (e.g. origin/main after a fetch); the changes
+                    are then applied with a 3-way merge, refused on conflict
+  --keep-worktree   `back` only: copy the work back but keep the worktree
+  --dry-run         say what would move, change nothing
+
+Exit codes: 0 moved (or dry run), 1 refused or failed (the message says what is where), 2 usage.
+
+Examples:
+  worktree-move out checkout-flow
+  worktree-move out checkout-flow src/cart/ README.md --type fix
+  worktree-move back checkout-flow --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+DEFAULT_WORKTREE_DIR = ".claude/worktrees"
+BACKUP_DAYS = 14
+
+
+class Refused(Exception):
+    pass
+
+
+def git(cwd: str, *args: str, binary: bool = False, check: bool = True, stdin: bytes | None = None):
+    """Run git in `cwd`; stdout as text (or bytes). Raises Refused with git's message on failure
+    when `check`."""
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, input=stdin, timeout=300, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise Refused(f"git {' '.join(args[:2])} failed: {e}") from None
+    if check and r.returncode != 0:
+        msg = r.stderr.decode("utf-8", "replace").strip() or r.stdout.decode("utf-8", "replace").strip()
+        raise Refused(f"git {' '.join(args[:3])}: {msg[:400]}")
+    if binary:
+        return r.stdout if check else (r.returncode, r.stdout)
+    raw = r.stdout if r.returncode == 0 else (r.stderr or r.stdout)
+    out = raw.decode("utf-8", "replace").strip("\n")
+    return out if check else (r.returncode, out)
+
+
+# ---------------------------------------------------------------------------------------------
+# Repo layout
+# ---------------------------------------------------------------------------------------------
+
+
+def main_checkout(cwd: str) -> str:
+    code, common = git(cwd, "rev-parse", "--git-common-dir", check=False)
+    if code != 0:
+        raise Refused(f"{cwd} is not inside a git repo")
+    common = os.path.realpath(os.path.join(cwd, common)) if not os.path.isabs(common) else os.path.realpath(common)
+    if os.path.basename(common) != ".git":
+        raise Refused("bare repos or unusual layouts aren't supported (no .git directory in the main checkout)")
+    return os.path.dirname(common)
+
+
+def worktrees(main: str) -> list:
+    """Linked worktrees (real paths), main checkout excluded."""
+    out = []
+    for line in git(main, "worktree", "list", "--porcelain").splitlines():
+        if line.startswith("worktree "):
+            out.append(os.path.realpath(line[len("worktree ") :]))
+    return out[1:]
+
+
+def status(cwd: str) -> list:
+    """[(XY, path, original path or '')] from `git status --porcelain -z`, untracked files
+    listed one by one."""
+    raw = git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all", binary=True)
+    parts = raw.decode("utf-8", "surrogateescape").split("\0")
+    out = []
+    i = 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        xy, path = entry[:2], entry[3:]
+        orig = ""
+        if xy[0] in "RC":
+            orig = parts[i]
+            i += 1
+        out.append((xy, path, orig))
+    return out
+
+
+UNMERGED = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
+
+
+def is_node_modules_link(root: str, rel: str) -> bool:
+    return os.path.basename(rel.rstrip("/")) == "node_modules" and os.path.islink(os.path.join(root, rel.rstrip("/")))
+
+
+def split_changes(root: str, entries: list, only: list | None = None) -> tuple:
+    """(tracked paths, untracked paths) among `entries`, limited to paths at or under `only`."""
+
+    def wanted(p: str) -> bool:
+        return not only or any(p == o or p.startswith(o.rstrip("/") + "/") for o in only)
+
+    tracked: list = []
+    untracked: list = []
+    for xy, path, orig in entries:
+        if xy in UNMERGED:
+            raise Refused(f"{path} has an unresolved merge conflict; resolve it first")
+        if xy == "??":
+            # A trailing slash marks a nested repo, such as a worktree under .claude/worktrees/.
+            if wanted(path) and not path.endswith("/") and not is_node_modules_link(root, path):
+                untracked.append(path)
+        elif xy != "!!":
+            for p in (path, orig):
+                if p and (wanted(path) or wanted(orig)) and p not in tracked:
+                    tracked.append(p)
+    return tracked, untracked
+
+
+def rel_to(root: str, cwd: str, p: str) -> str:
+    full = os.path.realpath(os.path.join(cwd, p))
+    rel = os.path.relpath(full, root)
+    if rel == "." or rel.startswith(".."):
+        raise Refused(f"{p} is not inside {root}")
+    return rel.replace(os.sep, "/")
+
+
+def same_file(a: str, b: str) -> bool:
+    if os.path.islink(a) or os.path.islink(b):
+        return os.path.islink(a) and os.path.islink(b) and os.readlink(a) == os.readlink(b)
+    if not os.path.lexists(a) or not os.path.lexists(b):
+        return not os.path.lexists(a) and not os.path.lexists(b)
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        return fa.read() == fb.read()
+
+
+def copy_file(src: str, dst: str) -> None:
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.islink(src):
+        os.symlink(os.readlink(src), dst)
+    else:
+        shutil.copy2(src, dst)
+
+
+def remove_file(root: str, rel: str) -> None:
+    """Delete a file and the directories it leaves empty, up to `root`."""
+    p = os.path.join(root, rel)
+    if os.path.lexists(p):
+        os.unlink(p)
+    d = os.path.dirname(p)
+    while d != root and d.startswith(root + os.sep):
+        try:
+            os.rmdir(d)
+        except OSError:
+            break
+        d = os.path.dirname(d)
+
+
+# ---------------------------------------------------------------------------------------------
+# Backups
+# ---------------------------------------------------------------------------------------------
+
+
+def backup(direction: str, slug: str, src_root: str, patch: bytes, untracked: list, meta: dict) -> str:
+    base = rc.state_dir("worktree-move")
+    cutoff = time.time() - BACKUP_DAYS * 86400
+    for old in os.listdir(base):
+        p = os.path.join(base, old)
+        if os.path.isdir(p) and os.path.getmtime(p) < cutoff:
+            shutil.rmtree(p, ignore_errors=True)
+    d = tempfile.mkdtemp(prefix=time.strftime("%Y%m%d-%H%M%S") + f"-{direction}-{slug}-", dir=base)
+    os.makedirs(os.path.join(d, "untracked"))
+    with open(os.path.join(d, "tracked.patch"), "wb") as fh:
+        fh.write(patch)
+    for rel in untracked:
+        copy_file(os.path.join(src_root, rel), os.path.join(d, "untracked", rel))
+    rc.atomic_write(os.path.join(d, "meta.json"), json.dumps(meta, indent=1))
+    return d
+
+
+def apply_patch(root: str, patch_file: str, three_way: bool) -> None:
+    """Apply a binary patch to `root`'s working tree. A plain apply is checked first and is all or
+    nothing. A 3-way apply (only ever into a fresh worktree, which the caller throws away on
+    failure) can't be checked ahead: `--check` passes on patches that then conflict. Its result
+    is staged, so it is unstaged again to read as plain uncommitted work."""
+    args = ["apply", "--binary"] + (["--3way"] if three_way else [])
+    if not three_way:
+        code, out = git(root, *args, "--check", patch_file, check=False)
+        if code != 0:
+            raise Refused(f"the changes don't apply cleanly in {root}: {out or 'conflict'}")
+    code, out = git(root, *args, patch_file, check=False)
+    if code != 0:
+        raise Refused(f"the changes don't apply cleanly in {root}: {out or 'conflict'}")
+    if three_way:
+        git(root, "reset", "-q")
+
+
+# ---------------------------------------------------------------------------------------------
+# out
+# ---------------------------------------------------------------------------------------------
+
+
+def move_out(cwd: str, slug: str, paths: list, branch: str, base: str | None, wt_dir: str, dry_run: bool) -> list:
+    main = main_checkout(cwd)
+    if not slug or "/" in slug or slug.startswith((".", "-")):
+        raise Refused(f"bad slug {slug!r}: use a short name like checkout-flow")
+    wt = os.path.join(main, wt_dir, slug)
+    only = [rel_to(main, cwd, p) for p in paths] if paths else None
+    tracked, untracked = split_changes(main, status(main), only)
+    if not tracked and not untracked:
+        raise Refused("no uncommitted changes to move" + (f" under {', '.join(paths)}" if paths else ""))
+    if os.path.lexists(wt):
+        raise Refused(f"{wt} already exists; pick another slug")
+    if git(main, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}", check=False)[0] == 0:
+        raise Refused(f"branch {branch} already exists; pick another slug or --branch")
+    head = git(main, "rev-parse", "HEAD")
+    start = git(main, "rev-parse", "--verify", f"{base}^{{commit}}") if base else head
+    three_way = start != head
+
+    lines = [
+        f"{'would move' if dry_run else 'moving'} {len(tracked)} changed and {len(untracked)} untracked path(s)",
+        f"  from {main}",
+        f"  to   {wt} (new branch {branch} from {base or 'HEAD'} {start[:10]})",
+    ]
+    lines += [f"    {p}" for p in tracked + untracked]
+    if dry_run:
+        return lines
+
+    patch = git(main, "diff", "--binary", "HEAD", "--", *tracked, binary=True) if tracked else b""
+    meta = {"direction": "out", "repo": main, "worktree": wt, "branch": branch, "base": start, "tracked": tracked, "untracked": untracked}
+    bdir = backup("out", slug, main, patch, untracked, meta)
+    git(main, "worktree", "add", "-q", "-b", branch, wt, start)
+    try:
+        clash = [p for p in untracked if os.path.lexists(os.path.join(wt, p))]
+        if clash:
+            raise Refused(f"{', '.join(clash[:5])} already exist at {base}; commit or move them by hand")
+        if patch:
+            apply_patch(wt, os.path.join(bdir, "tracked.patch"), three_way)
+        for rel in untracked:
+            copy_file(os.path.join(main, rel), os.path.join(wt, rel))
+    except Refused:
+        # Nothing in the main checkout was touched yet: undo the new worktree and branch.
+        git(main, "worktree", "remove", "--force", wt, check=False)
+        git(main, "branch", "-D", branch, check=False)
+        raise
+
+    moved = tracked + untracked
+    if three_way:
+        listed = {p for _, p, o in status(wt) for p in (p, o) if p}
+        bad = [p for p in moved if p not in listed]
+    else:
+        bad = [p for p in moved if not same_file(os.path.join(main, p), os.path.join(wt, p))]
+    if bad:
+        raise Refused(f"the copy in {wt} doesn't match for {', '.join(bad[:5])}; the main checkout is unchanged, backup in {bdir}")
+
+    # The copy is verified: now revert those paths in the main checkout.
+    if tracked:
+        git(main, "reset", "-q", "--", *tracked)
+        in_head = [p for p in tracked if git(main, "cat-file", "-e", f"HEAD:{p}", check=False)[0] == 0]
+        if in_head:
+            git(main, "checkout", "-q", "HEAD", "--", *in_head)
+        for p in tracked:
+            if p not in in_head:
+                remove_file(main, p)
+    for p in untracked:
+        remove_file(main, p)
+    lines[0] = lines[0].replace("moving", "moved")
+    lines += [f"continue in {wt}", f"backup: {bdir}"]
+    return lines
+
+
+# ---------------------------------------------------------------------------------------------
+# back
+# ---------------------------------------------------------------------------------------------
+
+
+def find_worktree(main: str, cwd: str, target: str | None, wt_dir: str) -> str:
+    linked = worktrees(main)
+    if target:
+        for cand in (os.path.join(main, wt_dir, target), os.path.join(cwd, target), target):
+            real = os.path.realpath(os.path.expanduser(cand))
+            if real in linked:
+                return real
+        raise Refused(f"{target} is not a worktree of {main} (see `git worktree list`)")
+    here = os.path.realpath(git(cwd, "rev-parse", "--show-toplevel"))
+    if here in linked:
+        return here
+    raise Refused("name the worktree (slug or path), or run this from inside it")
+
+
+def move_back(cwd: str, target: str | None, wt_dir: str, keep: bool, dry_run: bool) -> list:
+    main = main_checkout(cwd)
+    wt = find_worktree(main, cwd, target, wt_dir)
+    main_head = git(main, "rev-parse", "HEAD")
+    split = git(wt, "merge-base", "HEAD", main_head)
+    commits = int(git(wt, "rev-list", "--count", f"{split}..HEAD") or 0)
+    branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD")
+    tracked = [p for p in git(wt, "diff", "--name-only", "--no-renames", split, "--").splitlines() if p]
+    _, untracked = split_changes(wt, status(wt))
+    if not tracked and not untracked:
+        raise Refused(f"{wt} has no work that isn't already in the main checkout")
+
+    dirty = {p for _, path, orig in status(main) for p in (path, orig) if p}
+    clash = sorted(dirty & set(tracked + untracked))
+    if clash:
+        raise Refused(f"the main checkout has its own uncommitted changes in {', '.join(clash[:5])}; commit or move them first")
+    exists = [p for p in untracked if os.path.lexists(os.path.join(main, p))]
+    if exists:
+        raise Refused(f"{', '.join(exists[:5])} already exist in the main checkout")
+
+    lines = [
+        f"{'would bring' if dry_run else 'bringing'} {len(tracked)} changed and {len(untracked)} untracked path(s) back"
+        + (f" ({commits} local commit(s) become uncommitted changes)" if commits else ""),
+        f"  from {wt} (branch {branch})",
+        f"  to   {main}",
+    ]
+    lines += [f"    {p}" for p in tracked + untracked]
+    if dry_run:
+        return lines + ([] if keep else [f"then remove {wt} (branch {branch} kept)"])
+
+    patch = git(wt, "diff", "--binary", "--no-renames", split, "--", binary=True) if tracked else b""
+    slug = os.path.basename(wt)
+    meta = {"direction": "back", "repo": main, "worktree": wt, "branch": branch, "split": split, "tracked": tracked, "untracked": untracked}
+    bdir = backup("back", slug, wt, patch, untracked, meta)
+    if patch:
+        apply_patch(main, os.path.join(bdir, "tracked.patch"), three_way=False)
+    for rel in untracked:
+        copy_file(os.path.join(wt, rel), os.path.join(main, rel))
+
+    moved = tracked + untracked
+    if split == main_head:
+        bad = [p for p in moved if not same_file(os.path.join(wt, p), os.path.join(main, p))]
+    else:
+        listed = {p for _, path, orig in status(main) for p in (path, orig) if p}
+        bad = [p for p in moved if p not in listed]
+    if bad:
+        raise Refused(f"the copy in {main} doesn't match for {', '.join(bad[:5])}; the worktree is kept, backup in {bdir}")
+    lines[0] = lines[0].replace("bringing", "brought")
+    if keep:
+        return lines + [f"kept {wt}", f"backup: {bdir}"]
+
+    # Everything in the worktree is now in the main checkout (and the backup): remove it. --force
+    # is needed because its uncommitted changes are still there; they were just copied.
+    for xy, path, _ in status(wt):
+        if xy == "??" and is_node_modules_link(wt, path):
+            os.unlink(os.path.join(wt, path.rstrip("/")))
+    git(main, "worktree", "remove", "--force", wt)
+    git(main, "worktree", "prune")
+    return lines + [f"removed {wt} (branch {branch} kept)", f"continue in {main}", f"backup: {bdir}"]
+
+
+# ---------------------------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------------------------
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="worktree-move", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-C", dest="cwd", default=".", help="run as if started in this directory")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    o = sub.add_parser("out", help="move changes from the main checkout into a new worktree")
+    o.add_argument("slug")
+    o.add_argument("paths", nargs="*")
+    o.add_argument("--type", default="feat")
+    o.add_argument("--branch")
+    o.add_argument("--base")
+    o.add_argument("--dry-run", action="store_true")
+    b = sub.add_parser("back", help="bring a worktree's work back to the main checkout")
+    b.add_argument("target", nargs="?")
+    b.add_argument("--keep-worktree", action="store_true")
+    b.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    try:
+        cfg = rc.load_config()
+    except rc.TomlError as e:
+        rc.die(f"bad config {rc.config_path()}: {e}")
+    wt_dir = rc.get(cfg, "sessions.worktree_dir", DEFAULT_WORKTREE_DIR)
+    if not isinstance(wt_dir, str) or os.path.isabs(wt_dir) or ".." in wt_dir.split("/"):
+        rc.die("[sessions] worktree_dir must be a path inside the repo, like .claude/worktrees")
+    cwd = os.path.realpath(a.cwd)
+    try:
+        if a.cmd == "out":
+            lines = move_out(cwd, a.slug, a.paths, a.branch or f"{a.type}/{a.slug}", a.base, wt_dir, a.dry_run)
+        else:
+            lines = move_back(cwd, a.target, wt_dir, a.keep_worktree, a.dry_run)
+    except Refused as e:
+        rc.die(str(e))
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
