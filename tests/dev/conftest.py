@@ -23,6 +23,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 PLUGIN = os.path.join(ROOT, "plugins", "roommates-dev")
 BIN = os.path.join(PLUGIN, "bin")
 FAKE_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake_engine.py")
+# A test HTTP server that listens at once (stock http.server can stall on macOS; see the file).
+TINY_SERVER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tiny_server.py")
 SESSION = "sessaaaa1111"
 sys.dont_write_bytecode = True
 
@@ -71,6 +73,7 @@ class Helpers:
     under --import-mode=importlib)."""
 
     SESSION = SESSION
+    TINY_SERVER = TINY_SERVER
     free_port = staticmethod(free_port)
     port_open = staticmethod(port_open)
     wait_for = staticmethod(wait_for)
@@ -167,7 +170,7 @@ def servers(denv):
         name: str, port: int | None = None, cmd: list | None = None, args: tuple = (), session: str | None = None, cwd: str | None = None
     ):
         if cmd is None:
-            cmd = [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"]
+            cmd = [sys.executable, TINY_SERVER, str(port)]
         env = dict(denv)
         if session is not None:
             env["CLAUDE_CODE_SESSION_ID"] = session

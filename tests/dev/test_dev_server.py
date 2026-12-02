@@ -1,9 +1,10 @@
-"""dev-server: real child processes (python -m http.server on free ports), private state dirs."""
+"""dev-server: real child processes (tests/dev/tiny_server.py on free ports), private state dirs."""
 
 from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -68,7 +69,7 @@ def test_same_name_twice_in_one_session_is_refused(denv, servers, h):
 def test_port_taken_by_untracked_process_names_pid(denv, tmp_path, h):
     port = h.free_port()
     proc = subprocess.Popen(
-        [sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+        [sys.executable, h.TINY_SERVER, str(port)],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
@@ -78,8 +79,8 @@ def test_port_taken_by_untracked_process_names_pid(denv, tmp_path, h):
         r = denv.run("dev-server", "run", "web", "--port", str(port), "--", "true")
         assert r.returncode == 3
         assert "not started by dev-server" in r.stderr
-        if os.path.exists("/proc/net/tcp"):
-            assert f"pid {proc.pid}" in r.stderr and "http.server" in r.stderr
+        if os.path.exists("/proc/net/tcp") or shutil.which("lsof"):  # /proc on Linux, lsof on macOS
+            assert f"pid {proc.pid} (" in r.stderr
 
         denv.config(f"[dev]\nwatch_ports = [{port}]\n")
         data = ls_json(denv)
@@ -300,7 +301,7 @@ def test_leftovers_in_the_group_are_stopped_when_the_main_process_exits(denv, h)
     py = f'"{sys.executable}"'
     probe = f"import socket; socket.create_connection(('127.0.0.1', {port}), 0.2)"
     # Start a server in the background, wait until it listens, then let the main process exit.
-    script = f'{py} -m http.server {port} --bind 127.0.0.1 >/dev/null 2>&1 & until {py} -c "{probe}" 2>/dev/null; do sleep 0.1; done'
+    script = f'{py} "{h.TINY_SERVER}" {port} >/dev/null 2>&1 & until {py} -c "{probe}" 2>/dev/null; do sleep 0.1; done'
     r = denv.run("dev-server", "run", "web", "--", "/bin/sh", "-c", script, timeout=30)
     assert r.returncode == 0, r.stderr
     assert h.wait_for(lambda: not h.port_open(port), 5)
@@ -335,3 +336,25 @@ def test_bare_stop_inside_a_session_is_unchanged(denv, servers, h):
     servers("web", h.free_port())
     r = denv.run("dev-server", "stop")
     assert r.returncode == 0 and "stopped: web" in r.stdout
+
+
+def test_listeners_without_proc_use_lsof(load_cli, monkeypatch, tmp_path, h):
+    """macOS-shaped: no /proc socket tables, so owners come from `lsof -F` and `ps`."""
+    ds = load_cli("dev-server")
+    monkeypatch.setattr(ds, "_listeners_proc", lambda port: None)
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "lsof").write_text(
+        "#!/bin/sh\n"
+        'case "$*" in\n'
+        "  *'-d cwd'*) printf 'p4242\\nfcwd\\nn/Users/demo/app\\n' ;;\n"
+        "  *-iTCP:5555*) printf 'p4242\\nf7\\np4242\\nf9\\n' ;;\n"  # IPv4 and IPv6 sockets, one process
+        "esac\n"
+    )
+    (fake / "ps").write_text("#!/bin/sh\necho 'node server.js'\n")
+    for f in ("lsof", "ps"):
+        (fake / f).chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
+    assert ds.listeners(5555) == [{"pid": 4242, "cmd": "node server.js", "cwd": "/Users/demo/app"}]
+    assert ds.listeners(h.free_port()) == []
+    assert "pid 4242 (node server.js), cwd /Users/demo/app: not started by dev-server" in ds.owner_text(5555, [])
