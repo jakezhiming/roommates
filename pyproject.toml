@@ -1,0 +1,8 @@
+# Tool settings only. roommates is not a Python package: nothing here is built or installed,
+# and the plugins have no runtime dependencies. pytest is a dev-only dependency.
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# importlib mode: test files in different folders may share a name (test_doctor.py, test_cli.py).
+addopts = "-q --import-mode=importlib"
+norecursedirs = [".*", "node_modules", "__pycache__", "venv"]

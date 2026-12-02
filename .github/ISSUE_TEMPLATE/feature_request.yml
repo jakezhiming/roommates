@@ -1,0 +1,41 @@
+name: Feature request
+description: A problem you hit running several Claude Code sessions on one machine.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        roommates adds a rule when a real multi-session problem keeps happening. The most useful
+        request describes that problem with one concrete case, before any solution.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What went wrong, with one real example (the commands, the numbers, what you saw).
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you'd like roommates to do
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What you do about it today
+      description: Workarounds, other tools, or "nothing".
+  - type: dropdown
+    id: plugin
+    attributes:
+      label: Which plugin it fits
+      options:
+        - roommates
+        - roommates-browser
+        - roommates-guards
+        - roommates-memory
+        - roommates-dev
+        - roommates-sessions
+        - roommates-prompt-lint
+        - A new one
+        - Not sure
