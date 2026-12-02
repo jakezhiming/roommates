@@ -113,7 +113,7 @@ def check_timer() -> tuple:
     if p in ("linux", "wsl") and rc.which("systemctl"):
         code, out = _run(["systemctl", "--user", "is-enabled", TIMER + ".timer"])
         if code is None or code != 0 and ("not-found" in out or "No such file" in out or "Failed to connect" in out or not out):
-            return "ok", "sweep-timer", "not installed (optional: `roommates services install`)"
+            return "ok", "sweep-timer", "not installed (optional: `roommates services install worktree-sweep`)"
         _, active = _run(["systemctl", "--user", "is-active", TIMER + ".timer"])
         if active == "active":
             return "ok", "sweep-timer", f"{TIMER}.timer is active"
@@ -122,7 +122,7 @@ def check_timer() -> tuple:
         code, out = _run(["launchctl", "list"])
         if code == 0 and TIMER in out:
             return "ok", "sweep-timer", f"launchd agent {TIMER} is loaded"
-        return "ok", "sweep-timer", "not loaded (optional: `roommates services install`)"
+        return "ok", "sweep-timer", "not loaded (optional: `roommates services install worktree-sweep`)"
     return "ok", "sweep-timer", "no service manager found; run worktree-sweep by hand"
 
 

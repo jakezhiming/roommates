@@ -164,7 +164,7 @@ gone is pruned from git's list.
 Ignored files (build output, a copied `.env`) go with the worktree, exactly as with a plain
 `git worktree remove`. If a worktree holds an ignored file you can't recreate, lock it.
 
-The timer runs it every 30 minutes once you install services (`roommates services install`);
+The timer runs it every 30 minutes once you install it (`roommates services install worktree-sweep`);
 the log is `~/.cache/roommates/worktree-sweep.log`. To turn it off, uninstall the service or
 empty `worktree_roots`.
 
