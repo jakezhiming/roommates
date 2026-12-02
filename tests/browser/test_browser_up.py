@@ -1,0 +1,188 @@
+"""browser-up: finding Chrome, the start command per platform, starting, waiting and status.
+
+Chrome is played by fake_chrome.py (it answers /json/version), on a free port in temp dirs."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from conftest import HERE, load_cli  # noqa: E402
+
+FAKE = os.path.join(HERE, "fake_chrome.py")
+
+
+@pytest.fixture
+def fake_chrome(env, tmp_path):
+    """A `chrome` executable that runs fake_chrome.py; yields its argv log; kills what it started."""
+    exe = tmp_path / "chrome"
+    exe.write_text(f'#!/bin/sh\nexec {sys.executable} {FAKE} "$@"\n')
+    exe.chmod(exe.stat().st_mode | stat.S_IEXEC)
+    log = tmp_path / "chrome-argv.jsonl"
+    env.vars["FAKE_CHROME_LOG"] = str(log)
+    os.environ["FAKE_CHROME_LOG"] = str(log)
+    env.config({"cdp_host": "127.0.0.1", "cdp_port": env.cdp_ports[0], "chrome": str(exe)})
+    yield log
+    if log.exists():
+        for line in log.read_text().splitlines():
+            try:
+                os.kill(json.loads(line)["pid"], signal.SIGTERM)
+            except (ProcessLookupError, ValueError, KeyError):
+                pass
+
+
+def started(log) -> list:
+    return [json.loads(x) for x in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_help(env):
+    r = env.run("browser-up", "--help")
+    assert r.returncode == 0 and "Exit codes" in r.stdout and "WSL2" in r.stdout
+
+
+def test_status_when_down(env):
+    r = env.run("browser-up", "status")
+    assert r.returncode == 1 and r.stdout.startswith("down:")
+
+
+def test_start_waits_for_cdp_then_is_a_no_op(env, fake_chrome):
+    r = env.run("browser-up", "--wait", "10")
+    assert r.returncode == 0, r.stderr
+    assert "up: started FakeChrome/1.0 on http://127.0.0.1:" in r.stdout
+    argv = started(fake_chrome)[0]["argv"]
+    assert f"--remote-debugging-port={env.cdp_ports[0]}" in argv
+    profile = os.path.join(env.vars["XDG_DATA_HOME"], "roommates", "chrome-profile")
+    assert f"--user-data-dir={profile}" in argv and os.path.isdir(profile)
+    for flag in (
+        "--disable-features=CalculateNativeWinOcclusion",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-background-timer-throttling",
+        "--no-first-run",
+    ):
+        assert flag in argv
+    assert "--headless=new" not in argv
+    r = env.run("browser-up")
+    assert r.returncode == 0 and "already answers" in r.stdout and "warning" not in r.stderr
+    assert len(started(fake_chrome)) == 1
+    r = env.run("browser-up", "status")
+    assert r.returncode == 0 and "up: FakeChrome/1.0" in r.stdout and "flags: ok" in r.stdout
+
+
+def test_headless_and_extra_args(env, fake_chrome):
+    env.config(
+        {
+            "cdp_host": "127.0.0.1",
+            "cdp_port": env.cdp_ports[0],
+            "chrome": json.loads(json.dumps(str(fake_chrome.parent / "chrome"))),
+            "chrome_args": ["--window-size=900,700"],
+        }
+    )
+    assert env.run("browser-up", "--headless", "--wait", "10").returncode == 0
+    argv = started(fake_chrome)[0]["argv"]
+    assert "--headless=new" in argv and argv[-1] == "--window-size=900,700"
+
+
+def test_warns_about_a_chrome_without_the_flags(env, fake_chrome):
+    port = env.cdp_ports[0]
+    p = subprocess.Popen([sys.executable, FAKE, f"--remote-debugging-port={port}"])
+    try:
+        for _ in range(100):
+            if env.run("browser-up", "status").returncode == 0:
+                break
+            time.sleep(0.05)
+        r = env.run("browser-up")
+        assert r.returncode == 0 and "already answers" in r.stdout
+        assert "warning: this Chrome was started without --disable-features=CalculateNativeWinOcclusion" in r.stderr
+        assert "flags: missing" in env.run("browser-up", "status").stdout
+    finally:
+        p.terminate()
+        p.wait()
+
+
+def test_print_and_dry_run_start_nothing(env, fake_chrome):
+    r = env.run("browser-up", "--print")
+    assert r.returncode == 0 and r.stdout.startswith(str(fake_chrome.parent / "chrome") + " --remote-debugging-port=")
+    r = env.run("browser-up", "--dry-run")
+    assert r.returncode == 0 and r.stdout.startswith("would run: ")
+    assert started(fake_chrome) == []
+
+
+def test_chrome_that_exits_or_never_answers(env, fake_chrome):
+    r = env.run("browser-up", "--wait", "5", env={"FAKE_CHROME_MODE": "exit3"})
+    assert r.returncode == 1 and "exited with code 3" in r.stderr
+    r = env.run("browser-up", "--wait", "1", env={"FAKE_CHROME_MODE": "silent"})
+    assert r.returncode == 1 and "didn't answer" in r.stderr and "chrome.log" in r.stderr
+
+
+def test_no_chrome_found(env, tmp_path):
+    empty = tmp_path / "empty-bin"
+    empty.mkdir()
+    r = env.run("browser-up", "--wait", "1", env={"PATH": str(empty)})
+    assert r.returncode == 1 and "no Chrome or Chromium found" in r.stderr
+
+
+# --- the command per platform (imported, no processes) ----------------------------------------
+
+
+@pytest.fixture
+def up(env):
+    return load_cli("browser-up")
+
+
+def settings(**over):
+    import browserlib as bl
+
+    s = dict(bl.DEFAULTS)
+    s.update(over)
+    return s
+
+
+def test_wsl_starts_windows_chrome_through_powershell(up):
+    s = settings(chrome=r"C:\Chrome\chrome.exe")
+    argv = up.start_command(s, "wsl", up.find_chrome(s, "wsl"), headless=False)
+    assert argv[:4] == ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command"]
+    script = argv[4]
+    assert script.startswith('Start-Process -FilePath "C:\\Chrome\\chrome.exe" -ArgumentList @(')
+    assert '"--user-data-dir=$env:LOCALAPPDATA\\roommates\\chrome-profile"' in script
+    assert '"--remote-debugging-port=9222"' in script and "CalculateNativeWinOcclusion" in script
+
+
+def test_wsl_can_use_linux_chrome(up, tmp_path):
+    s = settings(chrome=str(tmp_path / "chromium"), wsl_use_linux_chrome=True)
+    argv = up.start_command(s, "wsl", up.find_chrome(s, "wsl"), headless=False)
+    assert argv[0] == str(tmp_path / "chromium") and "--remote-debugging-port=9222" in argv
+
+
+def test_macos_looks_in_applications(up, tmp_path, monkeypatch):
+    app = tmp_path / "Google Chrome"
+    app.write_text("")
+    monkeypatch.setattr(up, "MAC_PATHS", [str(tmp_path / "missing"), str(app)])
+    assert up.find_chrome(settings(), "macos") == str(app)
+
+
+def test_powershell_quoting(up):
+    assert up.ps_quote('a"b`c') == '"a`"b``c"'
+    assert up.win_to_wsl(r"C:\Program Files\x.exe") == "/mnt/c/Program Files/x.exe"
+
+
+def test_missing_flags(up):
+    full = (
+        "chrome --disable-features=Foo,CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows "
+        "--disable-renderer-backgrounding --disable-background-timer-throttling"
+    )
+    assert up.missing_flags(full) == []
+    assert up.missing_flags("chrome --remote-debugging-port=9222") == [
+        "--disable-features=CalculateNativeWinOcclusion",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        "--disable-background-timer-throttling",
+    ]
