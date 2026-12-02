@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  FORCE_COLOR: "1"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Shared library copies match common/
+        run: scripts/sync-common --check
+      # scripts/check pins the ruff version (RUFF_VERSION) and runs it through pipx here.
+      - name: ruff check and ruff format --check
+        run: scripts/check --only ruff
+      # Finds shell scripts by their #! line, skipping node_modules. shellcheck ships on the runner.
+      - name: shellcheck
+        run: scripts/check --only shellcheck
+
+  test:
+    name: Tests (${{ matrix.os }}, Python ${{ matrix.python }})
+    # Runner images are pinned rather than *-latest because of Python 3.9:
+    # - setup-python has no 3.9 build for ubuntu 26.04, so ubuntu-latest would break when it moves.
+    # - macos-15 is Apple silicon, where setup-python's newest 3.9 build is 3.9.13. That is old, but
+    #   it is the interpreter roommates must support (macOS ships 3.9). The Intel macos-13 image
+    #   with newer 3.9 builds has been retired.
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install pytest (dev only; the plugins have no runtime dependencies)
+        run: python -m pip install --disable-pip-version-check pytest
+      - name: pytest
+        run: python -m pytest tests
+
+  browser-e2e:
+    name: Browser tests (Node)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: tests/browser
+    steps:
+      - uses: actions/checkout@v7
+      - name: Skip when the browser tests are not in the repo yet
+        if: hashFiles('tests/browser/package.json') == ''
+        working-directory: .
+        run: echo "::notice title=Browser tests skipped::tests/browser/package.json not found"
+      - uses: actions/setup-node@v7
+        if: hashFiles('tests/browser/package.json') != ''
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v7
+        if: hashFiles('tests/browser/package.json') != ''
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        if: hashFiles('tests/browser/package.json') != ''
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install --no-audit --no-fund; fi
+      - name: Install Chromium
+        if: hashFiles('tests/browser/package.json') != ''
+        run: npx playwright install --with-deps chromium
+      - name: Node tests
+        if: hashFiles('tests/browser/package.json') != ''
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then npm test; else node --test; fi
+
+  validate:
+    name: Plugin manifests
+    runs-on: ubuntu-24.04
+    env:
+      # No login is needed to validate; keep the CLI from calling home or updating itself.
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      DISABLE_AUTOUPDATER: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install the Claude Code CLI
+        run: npm install -g --no-audit --no-fund @anthropic-ai/claude-code
+      - name: claude plugin validate (marketplace, then each plugin with --strict)
+        run: scripts/check --only validate
+
+  docs:
+    name: Docs links
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Relative links and anchors in every Markdown file
+        run: scripts/check-links
