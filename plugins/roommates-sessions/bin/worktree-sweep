@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Remove git worktrees that agent sessions left behind, once nothing in them can be lost.
+
+  worktree-sweep                   remove finished worktrees; say why each other one stays
+  worktree-sweep --dry-run         only say what would be removed, and why the rest stay
+  worktree-sweep --root ~/code     sweep repos under this directory (repeatable)
+  worktree-sweep --min-age 120     minutes with no change before a worktree counts as quiet
+
+Scope: git repos at or directly under each `[sessions] worktree_roots` entry (or --root), and
+only their worktrees that match `[sessions] worktree_globs` (default `<worktree_dir>/*`, which is `.claude/worktrees/*`,
+relative to the repo). The main checkout and anything outside those globs is never touched.
+
+A worktree is removed only when all of these hold:
+  - it isn't locked (`git worktree lock`)
+  - `git status --porcelain` is empty, apart from untracked `node_modules` symlinks
+  - HEAD is contained in a remote-tracking branch, so every commit is on a remote
+  - no process has its working directory inside it or its path on its command line
+  - no live Claude Code session's transcript mentions it (the last 16 MB of each are searched)
+  - nothing in it or in its git admin dir changed for --min-age minutes
+Removal unlinks the node_modules symlinks, then runs `git worktree remove` (never --force) and
+`git worktree prune`. The branch is kept. Worktrees whose directory is already gone are pruned.
+Ignored files (build output, a copied .env) go with the worktree, as with `git worktree remove`.
+
+Exit codes: 0 done (also when nothing was in scope), 1 error (bad config, git missing).
+Log: ~/.cache/roommates/worktree-sweep.log (not written on --dry-run).
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+DEFAULT_GLOBS = [".claude/worktrees/*"]
+DEFAULT_MIN_AGE = 60
+TRANSCRIPT_TAIL = 16 * 1024 * 1024
+WALK_LIMIT = 20000  # files looked at per worktree for the quiet check
+
+
+def git(cwd: str, *args: str, timeout: int = 60) -> tuple:
+    try:
+        r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return 1, "", str(e)
+    return r.returncode, r.stdout.strip(), r.stderr.strip()
+
+
+# ---------------------------------------------------------------------------------------------
+# Finding worktrees
+# ---------------------------------------------------------------------------------------------
+
+
+def find_repos(roots: list) -> list:
+    """Main checkouts at or directly under each root (a `.git` directory, not a worktree's
+    `.git` file)."""
+    out = []
+    for root in roots:
+        root = rc.expand(root)
+        for d in [root] + sorted(glob.glob(os.path.join(root, "*"))):
+            if os.path.isdir(os.path.join(d, ".git")) and os.path.realpath(d) not in out:
+                out.append(os.path.realpath(d))
+    return out
+
+
+def list_worktrees(repo: str) -> list:
+    """Linked worktrees of `repo` as dicts from `git worktree list --porcelain` (the main
+    checkout, always the first entry, is left out)."""
+    code, out, _ = git(repo, "worktree", "list", "--porcelain")
+    if code != 0:
+        return []
+    entries = []
+    for block in out.split("\n\n"):
+        e: dict = {}
+        for line in block.splitlines():
+            k, _, v = line.partition(" ")
+            e[k] = v or True
+        if e.get("worktree"):
+            entries.append(e)
+    return entries[1:]
+
+
+def in_scope(path: str, repo: str, globs: list) -> bool:
+    """Does the worktree match a glob? Relative globs are taken from the repo's root."""
+    forms = {path, os.path.realpath(path)}
+    for g in globs:
+        g = os.path.expanduser(g)
+        pattern = g if os.path.isabs(g) else os.path.join(repo, g)
+        if any(fnmatch.fnmatchcase(f, pattern) for f in forms):
+            return True
+    return False
+
+
+def node_modules_links(path: str, status: str) -> list | None:
+    """Untracked `node_modules` symlinks from `git status --porcelain`, or None when anything
+    else is uncommitted."""
+    links = []
+    for line in status.splitlines():
+        rel = line[3:].rstrip("/")
+        full = os.path.join(path, rel)
+        if line.startswith("?? ") and os.path.basename(rel) == "node_modules" and os.path.islink(full):
+            links.append(full)
+        else:
+            return None
+    return links
+
+
+def last_change(path: str, gitdir: str, now: float, min_age_s: float) -> float:
+    """Newest mtime under the worktree (symlinks not followed, at most WALK_LIMIT entries) and of
+    its git admin files. Stops early once something is newer than the quiet period."""
+    newest = 0.0
+    for f in ("index", "HEAD", "logs/HEAD"):
+        try:
+            newest = max(newest, os.path.getmtime(os.path.join(gitdir, f)))
+        except OSError:
+            pass
+    seen = 0
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)) and d != ".git"]
+        for name in [""] + filenames:
+            try:
+                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
+            except OSError:
+                pass
+            seen += 1
+        if now - newest < min_age_s or seen > WALK_LIMIT:
+            break
+    return newest
+
+
+# ---------------------------------------------------------------------------------------------
+# Who is using a worktree
+# ---------------------------------------------------------------------------------------------
+
+
+def process_table() -> list | None:
+    """(pid, cwd, command line) for every process we can see, or None when we can't tell.
+    Linux and WSL read /proc; macOS asks `ps` and `lsof` (best effort)."""
+    me = os.getpid()
+    if os.path.isdir("/proc/self"):
+        out = []
+        for d in os.listdir("/proc"):
+            if not d.isdigit() or int(d) == me:
+                continue
+            try:
+                cwd = os.readlink(f"/proc/{d}/cwd")
+            except OSError:
+                cwd = ""
+            try:
+                with open(f"/proc/{d}/cmdline", "rb") as fh:
+                    cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+            except OSError:
+                cmd = ""
+            out.append((int(d), cwd, cmd))
+        return out
+    if not rc.which("ps") or not rc.which("lsof"):
+        return None
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=20, check=True).stdout
+        ls = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn"], capture_output=True, text=True, timeout=30, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    cwds: dict = {}
+    pid = 0
+    for line in ls.splitlines():
+        if line.startswith("p") and line[1:].isdigit():
+            pid = int(line[1:])
+        elif line.startswith("n") and pid:
+            cwds[pid] = line[1:]
+    if not cwds:
+        return None
+    out = []
+    for line in ps.splitlines():
+        p, _, cmd = line.strip().partition(" ")
+        if p.isdigit() and int(p) != me:
+            out.append((int(p), cwds.get(int(p), ""), cmd.strip()))
+    return out
+
+
+def user_of(path: str, procs: list) -> str | None:
+    real = os.path.realpath(path)
+    for pid, cwd, cmd in procs:
+        if cwd and (cwd in (real, path) or cwd.startswith((real + os.sep, path + os.sep))):
+            return f"pid {pid} works in it ({cmd[:60] or cwd})"
+        if cmd and (path in cmd or real in cmd):
+            return f"pid {pid} names it ({cmd[:60]})"
+    return None
+
+
+def claude_dir() -> str:
+    return rc.expand(os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+
+
+def live_transcripts(cdir: str, now: float, recent_s: float) -> list:
+    """(label, transcript path) for every Claude Code session that may be live: its process in
+    the session registry is running, or (no registry at all) its transcript changed recently."""
+    out = []
+    regs = glob.glob(os.path.join(cdir, "sessions", "*.json"))
+    for f in regs:
+        try:
+            with open(f, encoding="utf-8") as fh:
+                d = json.load(fh)
+            pid = int(d.get("pid") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
+            continue
+        start = d.get("procStart")
+        comparable = sys.platform.startswith("linux") and isinstance(start, str) and start.isdigit()
+        if not pid or not rc.pid_alive(pid, start if comparable else None):
+            continue
+        sid = str(d.get("sessionId") or "")
+        label = str(d.get("name") or sid[:8] or f"pid {pid}")
+        out += [(label, t) for t in glob.glob(os.path.join(cdir, "projects", "*", sid + ".jsonl"))] if sid else []
+    if not regs:
+        for t in glob.glob(os.path.join(cdir, "projects", "*", "*.jsonl")):
+            try:
+                if now - os.path.getmtime(t) < recent_s:
+                    out.append((os.path.basename(t)[:8], t))
+            except OSError:
+                pass
+    return out
+
+
+def mentioned_by(path: str, transcripts: list) -> str | None:
+    """The first live session whose recent transcript names the worktree, by absolute path or
+    (Claude Code's default layout) as `worktrees/<slug>`."""
+    needles = {path.encode(), os.path.realpath(path).encode()}
+    if os.path.basename(os.path.dirname(path)) == "worktrees":
+        needles.add(("worktrees/" + os.path.basename(path)).encode())
+    for label, t in transcripts:
+        try:
+            with open(t, "rb") as fh:
+                fh.seek(0, 2)
+                fh.seek(max(0, fh.tell() - TRANSCRIPT_TAIL))
+                data = fh.read()
+        except OSError:
+            continue
+        if any(n in data for n in needles):
+            return label
+    return None
+
+
+# ---------------------------------------------------------------------------------------------
+# The sweep
+# ---------------------------------------------------------------------------------------------
+
+
+def sweep(repos: list, globs: list, min_age_min: float, dry_run: bool, procs=None, transcripts=None, now: float | None = None) -> list:
+    """Check every in-scope worktree and remove the finished ones (unless dry_run). Returns the
+    report lines. `procs` and `transcripts` are looked up when None (tests pass fakes)."""
+    now = now if now is not None else time.time()
+    min_age_s = min_age_min * 60
+    lines: list = []
+    cands: list = []
+    for repo in repos:
+        for wt in list_worktrees(repo):
+            path = wt["worktree"]
+            if not in_scope(path, repo, globs):
+                continue
+            label = os.path.relpath(path, os.path.dirname(repo)) if path.startswith(os.path.dirname(repo) + os.sep) else path
+            if "locked" in wt:
+                lines.append(f"keep {label}: locked")
+                continue
+            if "prunable" in wt or not os.path.isdir(path):
+                lines.append(f"{'would prune' if dry_run else 'pruned'} {label}: directory is gone")
+                if not dry_run:
+                    git(repo, "worktree", "prune")
+                continue
+            # --no-optional-locks: a plain status refreshes the index, which would restart the quiet period
+            code, status, err = git(path, "--no-optional-locks", "status", "--porcelain")
+            if code != 0:
+                lines.append(f"keep {label}: git status failed ({err[:80]})")
+                continue
+            links = node_modules_links(path, status)
+            if links is None:
+                lines.append(f"keep {label}: uncommitted changes ({len(status.splitlines())} paths)")
+                continue
+            _, remote, _ = git(path, "for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes")
+            if not remote:
+                lines.append(f"keep {label}: HEAD is not on any remote branch (unpushed commits)")
+                continue
+            _, gitdir, _ = git(path, "rev-parse", "--absolute-git-dir")
+            quiet = (now - last_change(path, gitdir, now, min_age_s)) / 60
+            if quiet < min_age_min:
+                lines.append(f"keep {label}: changed {max(0, quiet):.0f} min ago (quiet period {min_age_min:g} min)")
+                continue
+            cands.append((repo, path, label, links))
+
+    if cands and procs is None:
+        procs = process_table()
+    if cands and transcripts is None:
+        transcripts = live_transcripts(claude_dir(), now, min_age_s)
+    for repo, path, label, links in cands:
+        if procs is None:
+            lines.append(f"keep {label}: can't list processes on this system to check it's unused")
+            continue
+        user = user_of(path, procs)
+        if user:
+            lines.append(f"keep {label}: in use, {user}")
+            continue
+        session = mentioned_by(path, transcripts or [])
+        if session:
+            lines.append(f"keep {label}: live session '{session}' mentions it")
+            continue
+        if dry_run:
+            lines.append(f"would remove {label}" + (f" (and unlink {len(links)} node_modules symlink(s))" if links else ""))
+            continue
+        targets = [(link, os.readlink(link)) for link in links]
+        for link, _ in targets:
+            os.unlink(link)
+        code, _, err = git(repo, "worktree", "remove", path)
+        if code != 0:
+            for link, target in targets:  # put things back the way they were
+                if not os.path.lexists(link):
+                    os.symlink(target, link)
+            lines.append(f"keep {label}: git worktree remove refused ({err[:120]})")
+            continue
+        git(repo, "worktree", "prune")
+        lines.append(f"removed {label} (branch kept)")
+    return lines
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="worktree-sweep", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--dry-run", action="store_true", help="only list what would be removed and why others stay")
+    ap.add_argument("--root", action="append", help="directory holding git repos (repeatable; replaces worktree_roots)")
+    ap.add_argument("--min-age", type=float, help="minutes with no change before removal (default 60)")
+    a = ap.parse_args(argv)
+    try:
+        cfg = rc.load_config()
+    except rc.TomlError as e:
+        rc.die(f"bad config {rc.config_path()}: {e}")
+    if not rc.which("git"):
+        rc.die("git not found on PATH")
+    roots = a.root or rc.get(cfg, "sessions.worktree_roots", [])
+    wt_dir = rc.get(cfg, "sessions.worktree_dir", "")
+    globs = rc.get(cfg, "sessions.worktree_globs", [wt_dir.rstrip("/") + "/*"] if isinstance(wt_dir, str) and wt_dir else DEFAULT_GLOBS)
+    min_age = a.min_age if a.min_age is not None else rc.get(cfg, "sessions.sweep_min_age_minutes", DEFAULT_MIN_AGE)
+    if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots):
+        rc.die("[sessions] worktree_roots must be a list of directories")
+    if not isinstance(globs, list) or not all(isinstance(g, str) for g in globs):
+        rc.die("[sessions] worktree_globs must be a list of patterns")
+    if not isinstance(min_age, (int, float)) or isinstance(min_age, bool) or min_age < 0:
+        rc.die("[sessions] sweep_min_age_minutes must be a number of minutes, 0 or more")
+    if not roots:
+        print("nothing to sweep: set [sessions] worktree_roots in the roommates config, or pass --root DIR")
+        return 0
+    lines = sweep(find_repos(roots), globs, float(min_age), a.dry_run)
+    print("\n".join(lines) if lines else "no worktrees in scope")
+    if not a.dry_run:
+        for line in lines:
+            rc.log("worktree-sweep", line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
