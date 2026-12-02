@@ -100,7 +100,7 @@ def ruff_cmd() -> list[str] | None:
     if tool("uvx"):
         return ["uvx", f"ruff@{RUFF_VERSION}"]
     if tool("pipx"):
-        return ["pipx", "run", f"ruff=={RUFF_VERSION}"]
+        return ["pipx", "run", "--spec", f"ruff=={RUFF_VERSION}", "ruff"]
     if tool("ruff"):
         return ["ruff"]  # whatever version is installed; may disagree with CI
     return None
