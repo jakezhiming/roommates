@@ -15,18 +15,38 @@ Import it from a plugin script with:
 from __future__ import annotations
 
 import contextlib
-import datetime as _dt
+import importlib
 import json
 import os
-import platform
 import re
-import shutil
-import subprocess
 import sys
-import tempfile
 import time
-from collections.abc import Iterator
-from typing import Any, Callable
+
+TYPE_CHECKING = False
+if TYPE_CHECKING:  # annotations only: importing typing costs every hook start-up
+    from collections.abc import Iterator
+    from typing import Any, Callable
+
+
+class _LazyModule:
+    """Imports a stdlib module on first attribute access. Every hook imports this file on every
+    tool call, and most calls never need subprocess, tempfile and friends."""
+
+    def __init__(self, name: str):
+        self._name = name
+        self._mod = None
+
+    def __getattr__(self, attr: str) -> Any:
+        if self._mod is None:
+            self._mod = importlib.import_module(self._name)
+        return getattr(self._mod, attr)
+
+
+_dt = _LazyModule("datetime")
+platform = _LazyModule("platform")
+shutil = _LazyModule("shutil")
+subprocess = _LazyModule("subprocess")
+tempfile = _LazyModule("tempfile")
 
 VERSION = "0.1.0"
 
@@ -562,19 +582,80 @@ def session_id() -> str:
     return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
 
 
+def claude_config_dir() -> str:
+    """Claude Code's own config folder: $CLAUDE_CONFIG_DIR, else ~/.claude."""
+    v = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    return expand(v) if v else os.path.expanduser("~/.claude")
+
+
+def claude_session_entry(pid: int) -> dict | None:
+    """Claude Code's registry record for a live session process (`<config>/sessions/<pid>.json`),
+    or None. The record's `procStart` must match the process now running under `pid`, so a
+    reused pid never passes for a session. Where the start token can't be compared (macOS, where
+    Claude Code's format isn't known here), a running pid is accepted."""
+    if pid <= 0:
+        return None
+    try:
+        with open(os.path.join(claude_config_dir(), "sessions", f"{int(pid)}.json"), encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict):
+        return None
+    now = proc_start(pid)
+    if now is None:
+        return None
+    want = d.get("procStart")
+    if sys.platform.startswith("linux") and want is not None and str(want) != now:
+        return None
+    return d
+
+
+def claude_sessions(live_only: bool = True) -> list:
+    """Every record in Claude Code's session registry (only live ones by default)."""
+    out = []
+    d = os.path.join(claude_config_dir(), "sessions")
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for f in sorted(names):
+        if not (f.endswith(".json") and f[:-5].isdigit()):
+            continue
+        pid = int(f[:-5])
+        if live_only:
+            e = claude_session_entry(pid)
+        else:
+            try:
+                with open(os.path.join(d, f), encoding="utf-8") as fh:
+                    e = json.load(fh)
+            except (OSError, ValueError):
+                e = None
+        if isinstance(e, dict):
+            out.append(e)
+    return out
+
+
 def session_pid() -> int:
-    """The pid of the Claude Code process that owns this shell: $CLAUDE_PID when set, else the
-    nearest ancestor whose command line looks like Claude Code, else 0."""
+    """The pid of the Claude Code process that owns this shell or hook: $CLAUDE_PID when set and
+    running, else the nearest ancestor with a live entry in Claude Code's session registry, else
+    the nearest ancestor whose command line looks like Claude Code, else 0."""
     v = os.environ.get("CLAUDE_PID", "")
     if v.isdigit() and pid_alive(int(v)):
         return int(v)
+    chain = []
     pid = os.getppid()
-    for _ in range(12):
+    for _ in range(16):
         if pid <= 1:
             break
-        if _looks_like_claude(pid):
-            return pid
+        chain.append(pid)
         pid = parent_pid(pid)
+    for p in chain:
+        if claude_session_entry(p):
+            return p
+    for p in chain:
+        if _looks_like_claude(p):
+            return p
     return 0
 
 
@@ -811,12 +892,18 @@ def ask(reason: str, event: str = "PreToolUse") -> None:
     _emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "ask", "permissionDecisionReason": reason}})
 
 
-def rewrite(tool_input: dict, new_fields: dict, reason: str, context: str | None = None) -> None:
-    """Allow the call with changed input. `updatedInput` replaces the whole input object, so the
-    unchanged fields are copied over. `context` is told to Claude."""
+def rewrite(tool_input: dict, new_fields: dict, reason: str, context: str | None = None, decision: str | None = None) -> None:
+    """Run the call with changed input. `updatedInput` replaces the whole input object, so the
+    unchanged fields are copied over. `context` is told to Claude.
+
+    With no `decision`, the edited command still goes through the user's own permission rules.
+    `decision="allow"` would approve it outright, which a guard that only edits a flag must not do."""
     updated = dict(tool_input)
     updated.update(new_fields)
-    out: dict = {"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": reason, "updatedInput": updated}
+    out: dict = {"hookEventName": "PreToolUse", "updatedInput": updated}
+    if decision:
+        out["permissionDecision"] = decision
+        out["permissionDecisionReason"] = reason
     if context:
         out["additionalContext"] = context
     _emit({"hookSpecificOutput": out})
