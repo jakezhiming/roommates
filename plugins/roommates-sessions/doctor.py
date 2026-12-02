@@ -73,6 +73,10 @@ def check_config(cfg: dict) -> list:
         ),
         "sweep_min_age_minutes": (lambda v: is_num(v) and v >= 0, "a number of minutes, 0 or more"),
         "digest_max_chars": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 2000, "a whole number, 2000 or more"),
+        "move_skip_ignored": (
+            lambda v: isinstance(v, list) and all(isinstance(x, str) and x and "/" not in x for x in v),
+            "a list of directory names",
+        ),
     }
     for key, (valid, what) in rules.items():
         if key in s and not valid(s[key]):

@@ -10,6 +10,13 @@ worktree_dir = ".claude/worktrees"
 # Default: everything directly under worktree_dir.
 worktree_globs = [".claude/worktrees/*"]
 
+# Ignored directories `worktree-move back` leaves behind (and removes with the worktree) instead
+# of copying them to the main checkout: things an install or a build recreates. Any other
+# ignored file, like a .env.local, is copied back.
+move_skip_ignored = ["node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
+                     ".ruff_cache", ".tox", ".next", ".nuxt", ".turbo", ".parcel-cache", ".cache",
+                     "dist", "build", "target", "coverage"]
+
 # Minutes with no change (files, index, HEAD) before the sweep may remove a worktree.
 sweep_min_age_minutes = 60
 

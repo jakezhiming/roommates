@@ -204,14 +204,20 @@ How it stays safe:
   in a path the task touches, when an untracked file would be overwritten, or when the patch
   doesn't apply cleanly. Commits made in the worktree come back as uncommitted changes; the
   branch keeps them.
-- Every move keeps a backup (the patch plus the untracked files) under
+- `back` brings the worktree's ignored files too (a `.env.local`, local certificates), except
+  directories you rebuild (`node_modules`, `.venv`, `dist`, `build` and the like, set by
+  `[sessions] move_skip_ignored`), which go with the worktree. If an ignored file differs from
+  the main checkout's copy, it refuses; `--drop-ignored` keeps the main checkout's and puts the
+  worktree's in the backup.
+- Every move keeps a backup (the patch plus the untracked and ignored files) under
   `~/.local/state/roommates/worktree-move/` for 14 days.
 - Changes always arrive unstaged. Untracked `node_modules` symlinks stay behind.
 
 `--base origin/main` starts the worktree from another commit instead of the checkout's HEAD; the
 changes then go through a 3-way merge, and a conflict is refused. `--dry-run` shows what would
 move. `back` removes the worktree with `git worktree remove --force`, because its uncommitted
-changes are still in it at that point, already copied and backed up; `--keep-worktree` skips that.
+changes and ignored files are still in it at that point, already copied and backed up (apart
+from the rebuildable directories it lists as left behind); `--keep-worktree` skips that.
 
 ## What is untested
 

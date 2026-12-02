@@ -9,13 +9,17 @@ checkout's HEAD, or --base REF), copies the uncommitted changes there (all of th
 PATHs), checks the copy, and only then reverts those paths in the main checkout.
 
 back: takes the worktree's commits since it split from the main checkout's HEAD plus its
-uncommitted and untracked files, applies them to the main checkout as uncommitted changes,
-checks them, and removes the worktree (`--keep-worktree` to keep it). The branch is kept.
+uncommitted, untracked and ignored files (a `.env.local`, a local certificate), applies them to
+the main checkout as uncommitted changes, checks them, and removes the worktree
+(`--keep-worktree` to keep it). The branch is kept. Ignored directories you can rebuild
+(node_modules, .venv, dist, build... see [sessions] move_skip_ignored) are left behind and go
+with the worktree. An ignored file that differs from the main checkout's copy is refused,
+unless --drop-ignored.
 
 Both directions refuse, before changing anything, when the destination has its own changes in
 any of the paths, or when the patch doesn't apply. Tracked changes travel as a binary git patch
 and untracked files are copied, so the shared `git stash` (which parallel sessions also use) is
-never touched. A backup of what moved (patch plus untracked files) is kept for 14 days under
+never touched. A backup of what moved (patch plus untracked and ignored files) is kept for 14 days under
 ~/.local/state/roommates/worktree-move/. Changes arrive unstaged. Untracked `node_modules`
 symlinks are left behind.
 
@@ -26,6 +30,9 @@ Options:
   --base REF        start the worktree from REF (e.g. origin/main after a fetch); the changes
                     are then applied with a 3-way merge, refused on conflict
   --keep-worktree   `back` only: copy the work back but keep the worktree
+  --drop-ignored    `back` only: don't copy the worktree's ignored files back (they are still
+                    backed up); without it, an ignored file that differs from the main
+                    checkout's copy is refused
   --dry-run         say what would move, change nothing
 
 Exit codes: 0 moved (or dry run), 1 refused or failed (the message says what is where), 2 usage.
@@ -52,6 +59,26 @@ import roommates_common as rc  # noqa: E402
 
 DEFAULT_WORKTREE_DIR = ".claude/worktrees"
 BACKUP_DAYS = 14
+# Ignored directories `back` leaves behind: rebuilt by an install or a build, often large.
+DEFAULT_SKIP_IGNORED = [
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".cache",
+    "dist",
+    "build",
+    "target",
+    "coverage",
+]
 
 
 class Refused(Exception):
@@ -158,6 +185,8 @@ def rel_to(root: str, cwd: str, p: str) -> str:
 
 
 def same_file(a: str, b: str) -> bool:
+    if any(os.path.isdir(x) and not os.path.islink(x) for x in (a, b)):
+        return False
     if os.path.islink(a) or os.path.islink(b):
         return os.path.islink(a) and os.path.islink(b) and os.readlink(a) == os.readlink(b)
     if not os.path.lexists(a) or not os.path.lexists(b):
@@ -193,7 +222,41 @@ def remove_file(root: str, rel: str) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
-def backup(direction: str, slug: str, src_root: str, patch: bytes, untracked: list, meta: dict) -> str:
+def ignored_files(root: str, skip: list) -> tuple:
+    """(ignored files, ignored dirs left behind) in a worktree, as repo-relative paths. A directory
+    whose name is in `skip` (node_modules, dist...) is left behind whole, as is a nested repo."""
+    raw = git(root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", binary=True)
+    files: list = []
+    left: list = []
+    skip_set = set(skip)
+    for entry in raw.decode("utf-8", "surrogateescape").split("\0"):
+        rel = entry.rstrip("/")
+        if not rel:
+            continue
+        full = os.path.join(root, rel)
+        is_dir = entry.endswith("/") and not os.path.islink(full)
+        if skip_set & set(rel.split("/")) or (is_dir and os.path.lexists(os.path.join(full, ".git"))):
+            left.append(rel + "/" if is_dir else rel)
+            continue
+        if not is_dir:
+            files.append(rel)
+            continue
+        for dirpath, dirnames, filenames in os.walk(full):
+            keep = []
+            for d in dirnames:
+                sub = os.path.relpath(os.path.join(dirpath, d), root).replace(os.sep, "/")
+                if d in skip_set or os.path.lexists(os.path.join(dirpath, d, ".git")):
+                    left.append(sub + "/")
+                elif os.path.islink(os.path.join(dirpath, d)):
+                    files.append(sub)  # a symlink to a directory travels as a symlink
+                else:
+                    keep.append(d)
+            dirnames[:] = keep
+            files += [os.path.relpath(os.path.join(dirpath, f), root).replace(os.sep, "/") for f in filenames]
+    return sorted(files), sorted(left)
+
+
+def backup(direction: str, slug: str, src_root: str, patch: bytes, untracked: list, meta: dict, ignored: list = ()) -> str:
     base = rc.state_dir("worktree-move")
     cutoff = time.time() - BACKUP_DAYS * 86400
     for old in os.listdir(base):
@@ -206,6 +269,8 @@ def backup(direction: str, slug: str, src_root: str, patch: bytes, untracked: li
         fh.write(patch)
     for rel in untracked:
         copy_file(os.path.join(src_root, rel), os.path.join(d, "untracked", rel))
+    for rel in ignored:
+        copy_file(os.path.join(src_root, rel), os.path.join(d, "ignored", rel))
     rc.atomic_write(os.path.join(d, "meta.json"), json.dumps(meta, indent=1))
     return d
 
@@ -320,7 +385,7 @@ def find_worktree(main: str, cwd: str, target: str | None, wt_dir: str) -> str:
     raise Refused("name the worktree (slug or path), or run this from inside it")
 
 
-def move_back(cwd: str, target: str | None, wt_dir: str, keep: bool, dry_run: bool) -> list:
+def move_back(cwd: str, target: str | None, wt_dir: str, keep: bool, dry_run: bool, drop_ignored: bool = False, skip: list = ()) -> list:
     main = main_checkout(cwd)
     wt = find_worktree(main, cwd, target, wt_dir)
     main_head = git(main, "rev-parse", "HEAD")
@@ -329,8 +394,19 @@ def move_back(cwd: str, target: str | None, wt_dir: str, keep: bool, dry_run: bo
     branch = git(wt, "rev-parse", "--abbrev-ref", "HEAD")
     tracked = [p for p in git(wt, "diff", "--name-only", "--no-renames", split, "--").splitlines() if p]
     _, untracked = split_changes(wt, status(wt))
-    if not tracked and not untracked:
+    # Ignored files (a .env.local made in the worktree) would go with `git worktree remove
+    # --force`: they come back too, unless the main checkout already has the same file.
+    ignored, left_behind = ignored_files(wt, list(skip))
+    ignored_new = [p for p in ignored if not os.path.lexists(os.path.join(main, p))]
+    ignored_differ = [p for p in ignored if p not in ignored_new and not same_file(os.path.join(wt, p), os.path.join(main, p))]
+    ignored_in = [] if drop_ignored else ignored_new
+    if not tracked and not untracked and not ignored_in and not ignored_differ:
         raise Refused(f"{wt} has no work that isn't already in the main checkout")
+    if ignored_differ and not drop_ignored:
+        raise Refused(
+            f"ignored file(s) {', '.join(ignored_differ[:5])} differ between {wt} and the main checkout; "
+            "copy the one you want by hand, or pass --drop-ignored (the worktree's copies still go to the backup)"
+        )
 
     dirty = {p for _, path, orig in status(main) for p in (path, orig) if p}
     clash = sorted(dirty & set(tracked + untracked))
@@ -347,17 +423,35 @@ def move_back(cwd: str, target: str | None, wt_dir: str, keep: bool, dry_run: bo
         f"  to   {main}",
     ]
     lines += [f"    {p}" for p in tracked + untracked]
+    lines += [f"    {p} (ignored)" for p in ignored_in]
+    if drop_ignored:
+        lines += [f"    {p} (ignored, to the backup only)" for p in ignored_new + ignored_differ]
+    if left_behind and not keep:
+        lines.append(f"  left behind, removed with the worktree ([sessions] move_skip_ignored): {', '.join(left_behind[:8])}")
     if dry_run:
         return lines + ([] if keep else [f"then remove {wt} (branch {branch} kept)"])
 
     patch = git(wt, "diff", "--binary", "--no-renames", split, "--", binary=True) if tracked else b""
     slug = os.path.basename(wt)
-    meta = {"direction": "back", "repo": main, "worktree": wt, "branch": branch, "split": split, "tracked": tracked, "untracked": untracked}
-    bdir = backup("back", slug, wt, patch, untracked, meta)
+    meta = {
+        "direction": "back",
+        "repo": main,
+        "worktree": wt,
+        "branch": branch,
+        "split": split,
+        "tracked": tracked,
+        "untracked": untracked,
+        "ignored": ignored,
+        "left_behind": left_behind,
+    }
+    bdir = backup("back", slug, wt, patch, untracked, meta, ignored)
     if patch:
         apply_patch(main, os.path.join(bdir, "tracked.patch"), three_way=False)
-    for rel in untracked:
+    for rel in untracked + ignored_in:
         copy_file(os.path.join(wt, rel), os.path.join(main, rel))
+    bad = [p for p in ignored_in if not same_file(os.path.join(wt, p), os.path.join(main, p))]
+    if bad:
+        raise Refused(f"the copy in {main} doesn't match for {', '.join(bad[:5])}; the worktree is kept, backup in {bdir}")
 
     moved = tracked + untracked
     if split == main_head:
@@ -371,8 +465,9 @@ def move_back(cwd: str, target: str | None, wt_dir: str, keep: bool, dry_run: bo
     if keep:
         return lines + [f"kept {wt}", f"backup: {bdir}"]
 
-    # Everything in the worktree is now in the main checkout (and the backup): remove it. --force
-    # is needed because its uncommitted changes are still there; they were just copied.
+    # Everything in the worktree is now in the main checkout (and the backup), apart from the
+    # rebuildable directories listed above: remove it. --force is needed because its uncommitted
+    # changes and ignored files are still there; they were just copied.
     for xy, path, _ in status(wt):
         if xy == "??" and is_node_modules_link(wt, path):
             os.unlink(os.path.join(wt, path.rstrip("/")))
@@ -400,6 +495,7 @@ def main(argv: list | None = None) -> int:
     b = sub.add_parser("back", help="bring a worktree's work back to the main checkout")
     b.add_argument("target", nargs="?")
     b.add_argument("--keep-worktree", action="store_true")
+    b.add_argument("--drop-ignored", action="store_true")
     b.add_argument("--dry-run", action="store_true")
     a = ap.parse_args(argv)
     try:
@@ -409,12 +505,15 @@ def main(argv: list | None = None) -> int:
     wt_dir = rc.get(cfg, "sessions.worktree_dir", DEFAULT_WORKTREE_DIR)
     if not isinstance(wt_dir, str) or os.path.isabs(wt_dir) or ".." in wt_dir.split("/"):
         rc.die("[sessions] worktree_dir must be a path inside the repo, like .claude/worktrees")
+    skip = rc.get(cfg, "sessions.move_skip_ignored", DEFAULT_SKIP_IGNORED)
+    if not isinstance(skip, list) or not all(isinstance(x, str) and x and "/" not in x for x in skip):
+        rc.die('[sessions] move_skip_ignored must be a list of directory names, like ["node_modules", "dist"]')
     cwd = os.path.realpath(a.cwd)
     try:
         if a.cmd == "out":
             lines = move_out(cwd, a.slug, a.paths, a.branch or f"{a.type}/{a.slug}", a.base, wt_dir, a.dry_run)
         else:
-            lines = move_back(cwd, a.target, wt_dir, a.keep_worktree, a.dry_run)
+            lines = move_back(cwd, a.target, wt_dir, a.keep_worktree, a.dry_run, a.drop_ignored, skip)
     except Refused as e:
         rc.die(str(e))
     print("\n".join(lines))
