@@ -69,34 +69,42 @@ script on your own machine for your numbers.
 
 ## self-match-guard
 
-**The gotcha.** Claude Code runs every Bash command as `bash -c '<the whole command>'`. That
-shell's own command line contains everything you typed, including the pattern you hand to
-`pgrep -f`. So this wait loop never ends, because `pgrep` always finds one match, the shell
-running the loop:
+**The gotcha (Linux and WSL).** Claude Code runs every Bash command as
+`bash -c '<the whole command>'`. That shell's own command line contains everything you typed,
+including the pattern you hand to `pgrep -f`. With the procps `pgrep` that Linux and WSL ship,
+this wait loop never ends, because `pgrep` always finds one match, the shell running the loop:
 
 ```
 until ! pgrep -f job.py; do sleep 3; done; tail -5 job.log
 ```
 
 An "is it still running?" check always says yes, and `pkill -f job.py` kills the calling shell:
-in `pkill -f job.py; echo done`, the shell gets SIGTERM and `done` never prints. The usual fix is to bracket one letter,
-`pgrep -f '[j]ob.py'`: the regex still matches `job.py` in the real process, but the shell's
-command line now holds `[j]ob.py`, which the regex doesn't match.
+in `pkill -f job.py; echo done`, the shell gets SIGTERM and `done` never prints. The usual fix
+is to bracket one letter, `pgrep -f '[j]ob.py'`: the regex still matches `job.py` in the real
+process, but the shell's command line now holds `[j]ob.py`, which the regex doesn't match.
 
 You can see it on any Linux box (`$RANDOM` keeps the name unique):
 
 ```
-$ n=probe-$RANDOM; bash -c "pgrep -f $n"; echo "exit $?"
+$ n=probe-$RANDOM; bash -c "pgrep -f $n; echo exit \$?"
 48213
 exit 0
-$ bash -c "pgrep -f '[p]robe-1234'"; echo "exit $?"
+$ bash -c "pgrep -f '[p]robe-1234'; echo exit \$?"
 exit 1
 ```
+
+macOS doesn't have this problem by default. Its BSD `pgrep` and `pkill` leave out their own
+ancestors, the calling shell included, unless you pass `-a` ("include process ancestors in the
+match list"). So on a Mac, `pgrep -f job.py` in a wait loop works, and `pgrep -af job.py` falls
+into the same trap. Careful: `-a` means something else on Linux (`--list-full`, print the whole
+command line), so `pgrep -af` is a common habit carried over from Linux.
 
 **What the hook does.** For each `pgrep` or `pkill` call that has `-f` (or `--full`, or any flag
 bundle with `f` in it, like `-af`), it reads the pattern as an extended regex and checks it
 against the command's own text. If it matches, the call is denied, and the reason gives the
-fixed command with the first letter bracketed:
+fixed command with the first letter bracketed. On macOS it only checks calls that also have
+`-a`, since without it the shell can't match, and the reason adds that dropping `-a` works too.
+On Linux and WSL it checks every `-f` call:
 
 ```
 roommates self-match guard: `pgrep -f job.py` matches this command's own text. ...
@@ -288,6 +296,10 @@ hook decision with table-driven cases, fail-open behaviour on garbage input and 
 the kill switches, and for the write guard a crashing, hanging, mis-answering and unparseable
 rules engine, plus the `hooks.json` command line run through `sh`.
 
-Not tested: macOS (the hooks are plain Python and should behave the same; BSD `pgrep` takes the
-same `-f`), and a live Claude Code session driving the hooks end to end beyond my own use. The
+The self-match tests run every table case under both platform rules (Linux and macOS), and
+one test runs the real `pgrep` on the machine it's on and checks that the guard's verdict
+agrees: on Linux the plain pattern finds its own shell, on macOS only `-a` does. CI runs that on
+a macOS runner.
+
+Not tested: a live Claude Code session driving the hooks end to end beyond my own use. The
 `Task` tool name is matched for older Claude Code releases but I haven't run one.
