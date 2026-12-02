@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Check the links in every Markdown file in the repo.
+
+  scripts/check-links                 check relative links and #anchors in every *.md file
+  scripts/check-links docs README.md  check only these files or folders
+  scripts/check-links --external      also send a HEAD request to every http(s) link
+
+A link is broken when the file it points at does not exist, or when its #anchor matches no
+heading (GitHub-style slug) and no id/name attribute in the target file. Links inside code
+blocks and inline code are ignored. External links are skipped unless --external is given;
+CI never passes it, so a flaky website cannot fail a build.
+
+Exit codes: 0 all links fine, 1 broken links found (listed one per line), 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterator
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+SKIP_DIRS = {".git", ".claude", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+
+FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+INLINE_CODE_RE = re.compile(r"(`+)(?:(?!\1).)+?\1")
+INLINE_LINK_RE = re.compile(r"!?\[(?:[^\[\]]|\[[^\[\]]*\])*\]\(\s*(<[^>]*>|[^)\s]*)(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)")
+REF_DEF_RE = re.compile(r"^\s{0,3}\[[^\]]+\]:\s*(<[^>]*>|\S+)")
+HTML_ATTR_RE = re.compile(r"<(?:a|img)\b[^>]*?\b(?:href|src)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+HTML_ID_RE = re.compile(r"<[a-z][^>]*?\b(?:id|name)\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
+ATX_RE = re.compile(r"^\s{0,3}(#{1,6})(?:\s+(.*?))?(?:\s+#+)?\s*$")
+SETEXT_RE = re.compile(r"^\s{0,3}(=+|-+)\s*$")
+SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+
+
+def slugify(text: str) -> str:
+    """GitHub's heading anchor: rendered text, lowercased, punctuation dropped, spaces to dashes."""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)  # links and images keep their text
+    text = re.sub(r"<[^>]+>", "", text)  # inline HTML tags
+    text = text.replace("`", "")
+    text = re.sub(r"(?<![\w])_+(.+?)_+(?![\w])", r"\1", text)  # _emphasis_, not snake_case
+    text = text.strip().lower()
+    text = "".join(ch for ch in text if ch.isalnum() or ch in "-_ ")
+    return text.replace(" ", "-")
+
+
+def strip_code(lines: list[str], inline: bool = True) -> list[str]:
+    """Blank out fenced code blocks (and inline code if asked), keeping line numbers."""
+    out = []
+    fence = None
+    for line in lines:
+        m = FENCE_RE.match(line)
+        if fence:
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and line.strip() == m.group(1):
+                fence = None
+            out.append("")
+            continue
+        if m:
+            fence = m.group(1)
+            out.append("")
+            continue
+        out.append(INLINE_CODE_RE.sub("", line) if inline else line)
+    return out
+
+
+def anchors(path: str, cache: dict[str, set[str]]) -> set[str]:
+    """Every anchor a Markdown file defines: heading slugs (with -1, -2 for repeats) and HTML ids."""
+    if path in cache:
+        return cache[path]
+    with open(path, encoding="utf-8") as fh:
+        lines = strip_code(fh.read().splitlines(), inline=False)
+    found: set[str] = set()
+    seen: dict[str, int] = {}
+    for i, line in enumerate(lines):
+        text = None
+        m = ATX_RE.match(line)
+        if m:
+            text = m.group(2) or ""
+        elif i > 0 and lines[i - 1].strip() and SETEXT_RE.match(line) and not ATX_RE.match(lines[i - 1]):
+            text = lines[i - 1].strip()
+        if text is not None:
+            slug = slugify(text)
+            n = seen.get(slug, 0)
+            seen[slug] = n + 1
+            found.add(slug if n == 0 else f"{slug}-{n}")
+        for hid in HTML_ID_RE.findall(line):
+            found.add(hid)
+    cache[path] = found
+    return found
+
+
+def links(path: str) -> Iterator[tuple[int, str]]:
+    """(line number, target) for every link in a Markdown file, code excluded."""
+    with open(path, encoding="utf-8") as fh:
+        lines = strip_code(fh.read().splitlines())
+    for no, line in enumerate(lines, 1):
+        for m in INLINE_LINK_RE.finditer(line):
+            yield no, m.group(1)
+        m = REF_DEF_RE.match(line)
+        if m:
+            yield no, m.group(1)
+        for target in HTML_ATTR_RE.findall(line):
+            yield no, target
+
+
+def check_local(src: str, target: str, root: str, cache: dict[str, set[str]]) -> str | None:
+    """None if a relative link resolves, else the reason it doesn't."""
+    path, _, frag = target.partition("#")
+    path = urllib.parse.unquote(path.split("?", 1)[0])
+    if not path:
+        dest = src
+    elif path.startswith("/"):
+        dest = os.path.join(root, path.lstrip("/"))  # GitHub reads a leading / as the repo root
+    else:
+        dest = os.path.normpath(os.path.join(os.path.dirname(src), path))
+    if not os.path.exists(dest):
+        return f"no such file {os.path.relpath(dest, root)}"
+    if frag and dest.lower().endswith(".md") and os.path.isfile(dest):
+        frag = urllib.parse.unquote(frag)
+        if frag not in anchors(dest, cache) and frag.lower() not in anchors(dest, cache):
+            where = "this file" if dest == src else os.path.relpath(dest, root)
+            return f"no heading #{frag} in {where}"
+    return None
+
+
+def check_external(url: str, timeout: float = 10.0) -> str | None:
+    """None if the URL answers below 400 to HEAD (or GET when HEAD is refused)."""
+    headers = {"User-Agent": "roommates-check-links"}
+    for method in ("HEAD", "GET"):
+        req = urllib.request.Request(url, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout):
+                return None
+        except urllib.error.HTTPError as e:
+            if method == "HEAD" and e.code in (403, 405, 501):
+                continue
+            return f"HTTP {e.code}"
+        except Exception as e:  # DNS, TLS, timeout: all count as broken
+            return f"{type(e).__name__}: {e}"
+    return "unreachable"
+
+
+def markdown_files(paths: list[str], root: str) -> list[str]:
+    out = []
+    for p in paths:
+        if os.path.isfile(p):
+            out.append(os.path.abspath(p))
+            continue
+        for dirpath, dirnames, filenames in os.walk(p):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            out.extend(os.path.abspath(os.path.join(dirpath, f)) for f in sorted(filenames) if f.lower().endswith(".md"))
+    return out
+
+
+def run(paths: list[str], root: str, external: bool = False) -> list[str]:
+    """Check every Markdown file under paths; return one line per broken link."""
+    cache: dict[str, set[str]] = {}
+    ext_seen: dict[str, str | None] = {}
+    problems = []
+    for md in markdown_files(paths, root):
+        rel = os.path.relpath(md, root)
+        for no, raw in links(md):
+            target = raw[1:-1] if raw.startswith("<") and raw.endswith(">") else raw
+            if not target:
+                problems.append(f"{rel}:{no}: empty link target")
+                continue
+            if SCHEME_RE.match(target):
+                if external and target.lower().startswith(("http://", "https://")):
+                    url = target.split("#", 1)[0]
+                    if url not in ext_seen:
+                        ext_seen[url] = check_external(url)
+                    if ext_seen[url]:
+                        problems.append(f"{rel}:{no}: {target}: {ext_seen[url]}")
+                continue
+            why = check_local(md, target, root, cache)
+            if why:
+                problems.append(f"{rel}:{no}: {target}: {why}")
+    return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="check-links",
+        description=__doc__.split("\n\n")[0],
+        epilog=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("paths", nargs="*", help="files or folders to check (default: the whole repo)")
+    ap.add_argument("--root", default=ROOT, help="repo root, for /-rooted links and output paths (default: this repo)")
+    ap.add_argument("--external", action="store_true", help="also check http(s) links with HEAD requests (slow, needs network)")
+    args = ap.parse_args(argv)
+    root = os.path.abspath(args.root)
+    paths = args.paths or [root]
+    for p in paths:
+        if not os.path.exists(p):
+            print(f"check-links: no such file or folder: {p}", file=sys.stderr)
+            return 2
+    files = markdown_files(paths, root)
+    problems = run(paths, root, external=args.external)
+    for line in problems:
+        print(line)
+    if problems:
+        print(f"check-links: {len(problems)} broken link(s) in {len(files)} Markdown file(s)", file=sys.stderr)
+        return 1
+    print(f"check-links: ok, {len(files)} Markdown file(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

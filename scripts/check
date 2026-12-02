@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Run every check CI runs that can run on this machine, then print a summary.
+
+  scripts/check                        everything
+  scripts/check --only ruff,pytest     just these steps
+  scripts/check --skip validate        everything but these steps
+  scripts/check --python 3.9           run pytest under Python 3.9 (needs uv)
+
+Steps, in order:
+  sync-common  every plugin's lib/roommates_common.py matches common/
+  ruff         ruff check + ruff format --check, pinned version (via uvx or pipx)
+  shellcheck   every shell script in the repo, found by its #! line
+  pytest       tests/ (via uv, or python3 -m pytest)
+  node         tests/browser with npm test, once its node_modules are installed
+  check-links  relative links and #anchors in every Markdown file
+  validate     claude plugin validate on the marketplace and, --strict, on each plugin
+
+A step whose tool is missing is skipped with a note, not failed. CI has every tool, so a
+skip here can still fail there.
+
+Exit codes: 0 every step that ran passed, 1 a step failed, 2 usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+RUFF_VERSION = "0.17.6"  # keep in step with .github/workflows/ci.yml
+STEPS = ["sync-common", "ruff", "shellcheck", "pytest", "node", "check-links", "validate"]
+SKIP_DIRS = {".git", ".claude", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache"}
+SHELL_RE = re.compile(rb"^#!\s*(?:/usr/bin/env\s+)?(?:/usr)?(?:/bin/)?(?:ba|da|k)?sh\b")
+PYTHON_RE = re.compile(rb"^#!\s*(?:/usr/bin/env\s+)?(?:/usr)?(?:/bin/)?python3?\b")
+
+Result = tuple[str, str]  # (status, detail): status is ok | fail | skip
+
+
+def repo_files() -> list[str]:
+    """Repo-relative paths of tracked and untracked-but-not-ignored files."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", ROOT, "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            capture_output=True,
+            check=True,
+        ).stdout
+        files = [f for f in out.decode("utf-8", "replace").split("\0") if f]
+    except (OSError, subprocess.CalledProcessError):
+        files = []
+        for dirpath, dirnames, filenames in os.walk(ROOT):
+            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+            files += [os.path.relpath(os.path.join(dirpath, f), ROOT) for f in filenames]
+    return sorted(f for f in files if not (set(f.split("/")[:-1]) & SKIP_DIRS) and os.path.isfile(os.path.join(ROOT, f)))
+
+
+def by_shebang(pattern: re.Pattern[bytes], files: list[str]) -> list[str]:
+    found = []
+    for rel in files:
+        try:
+            with open(os.path.join(ROOT, rel), "rb") as fh:
+                first = fh.readline(200)
+        except OSError:
+            continue
+        if pattern.match(first):
+            found.append(rel)
+    return found
+
+
+def shell_scripts(files: list[str]) -> list[str]:
+    return [f for f in by_shebang(SHELL_RE, files) if not f.endswith((".py", ".md"))]
+
+
+def python_scripts(files: list[str]) -> list[str]:
+    """Extensionless Python CLIs (plugins/*/bin/*, scripts/*), which ruff skips unless named."""
+    return [f for f in by_shebang(PYTHON_RE, files) if "." not in os.path.basename(f)]
+
+
+def sh(cmd: list[str], cwd: str = ROOT) -> int:
+    print(f"$ {' '.join(cmd)}", flush=True)
+    return subprocess.run(cmd, cwd=cwd, check=False).returncode
+
+
+def tool(name: str) -> str | None:
+    return shutil.which(name)
+
+
+def step_sync_common(args) -> Result:
+    rc = sh([sys.executable, os.path.join(ROOT, "scripts", "sync-common"), "--check"])
+    return ("ok", "") if rc == 0 else ("fail", "run scripts/sync-common")
+
+
+def ruff_cmd() -> list[str] | None:
+    if tool("uvx"):
+        return ["uvx", f"ruff@{RUFF_VERSION}"]
+    if tool("pipx"):
+        return ["pipx", "run", f"ruff=={RUFF_VERSION}"]
+    if tool("ruff"):
+        return ["ruff"]  # whatever version is installed; may disagree with CI
+    return None
+
+
+def step_ruff(args) -> Result:
+    base = ruff_cmd()
+    if not base:
+        return "skip", "no uvx, pipx or ruff on PATH"
+    extra = python_scripts(repo_files())
+    bad = sh(base + ["check", "."] + extra) != 0
+    bad = sh(base + ["format", "--check", "."] + extra) != 0 or bad
+    return ("fail", "run ruff check --fix / ruff format") if bad else ("ok", f"ruff {RUFF_VERSION if base[0] != 'ruff' else '(PATH)'}")
+
+
+def step_shellcheck(args) -> Result:
+    scripts = shell_scripts(repo_files())
+    if not scripts:
+        return "ok", "no shell scripts"
+    if tool("shellcheck"):
+        base = ["shellcheck"]
+    elif tool("uvx"):
+        base = ["uvx", "--from", "shellcheck-py", "shellcheck"]
+    else:
+        return "skip", "shellcheck not installed"
+    rc = sh(base + scripts)
+    return ("ok", f"{len(scripts)} script(s)") if rc == 0 else ("fail", "")
+
+
+def step_pytest(args) -> Result:
+    if tool("uv"):
+        cmd = ["uv", "run", "--no-project", "--with", "pytest"]
+        if args.python:
+            cmd += ["--python", args.python]
+        cmd += ["python", "-m", "pytest", "tests"]
+    elif args.python:
+        return "skip", "--python needs uv"
+    elif subprocess.run([sys.executable, "-c", "import pytest"], capture_output=True, check=False).returncode == 0:
+        cmd = [sys.executable, "-m", "pytest", "tests"]
+    else:
+        return "skip", "no uv and no pytest for this python"
+    rc = sh(cmd)
+    if rc == 5:
+        return "ok", "no tests collected"
+    return ("ok", f"python {args.python}" if args.python else "") if rc == 0 else ("fail", "")
+
+
+def step_node(args) -> Result:
+    pkg_dir = os.path.join(ROOT, "tests", "browser")
+    if not os.path.exists(os.path.join(pkg_dir, "package.json")):
+        return "skip", "no tests/browser/package.json yet"
+    if not tool("npm"):
+        return "skip", "npm not installed"
+    if not os.path.isdir(os.path.join(pkg_dir, "node_modules")):
+        return "skip", "run npm ci in tests/browser first"
+    with open(os.path.join(pkg_dir, "package.json"), encoding="utf-8") as fh:
+        has_test = "test" in json.load(fh).get("scripts", {})
+    rc = sh(["npm", "test"] if has_test else ["node", "--test"], cwd=pkg_dir)
+    return ("ok", "") if rc == 0 else ("fail", "")
+
+
+def step_check_links(args) -> Result:
+    rc = sh([sys.executable, os.path.join(ROOT, "scripts", "check-links")])
+    return ("ok", "") if rc == 0 else ("fail", "")
+
+
+def step_validate(args) -> Result:
+    if not tool("claude"):
+        return "skip", "claude CLI not installed"
+    bad = sh(["claude", "plugin", "validate", "."]) != 0
+    plugins = sorted(os.path.dirname(p) for p in glob.glob(os.path.join(ROOT, "plugins", "*", ".claude-plugin")))
+    for p in plugins:
+        bad = sh(["claude", "plugin", "validate", "--strict", os.path.relpath(p, ROOT)]) != 0 or bad
+    return ("fail", "") if bad else ("ok", f"marketplace + {len(plugins)} plugin(s)")
+
+
+RUNNERS = {
+    "sync-common": step_sync_common,
+    "ruff": step_ruff,
+    "shellcheck": step_shellcheck,
+    "pytest": step_pytest,
+    "node": step_node,
+    "check-links": step_check_links,
+    "validate": step_validate,
+}
+
+
+def parse_steps(value: str, ap: argparse.ArgumentParser) -> list[str]:
+    names = [s.strip() for s in value.split(",") if s.strip()]
+    unknown = [n for n in names if n not in STEPS]
+    if unknown:
+        ap.error(f"unknown step(s) {', '.join(unknown)}; steps are {', '.join(STEPS)}")
+    return names
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="check",
+        description=__doc__.split("\n\n")[0],
+        epilog=__doc__.split("\n\n", 1)[1],
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    ap.add_argument("--only", metavar="STEPS", help="comma-separated steps to run")
+    ap.add_argument("--skip", metavar="STEPS", help="comma-separated steps to leave out")
+    ap.add_argument("--python", metavar="VERSION", help="Python version for pytest, e.g. 3.9 (needs uv)")
+    args = ap.parse_args(argv)
+    steps = parse_steps(args.only, ap) if args.only else list(STEPS)
+    if args.skip:
+        skip = parse_steps(args.skip, ap)
+        steps = [s for s in steps if s not in skip]
+
+    results = []
+    for name in steps:
+        print(f"\n== {name}", flush=True)
+        start = time.monotonic()
+        try:
+            status, detail = RUNNERS[name](args)
+        except OSError as e:
+            status, detail = "fail", str(e)
+        results.append((name, status, detail, time.monotonic() - start))
+
+    print("\nsummary")
+    for name, status, detail, secs in results:
+        print(f"  {status:<5} {name:<12} {secs:5.1f}s  {detail}".rstrip())
+    failed = [r[0] for r in results if r[1] == "fail"]
+    if failed:
+        print(f"\nfailed: {', '.join(failed)}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
