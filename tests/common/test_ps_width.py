@@ -14,7 +14,7 @@ PS_CALL = re.compile(r'\[\s*"ps"\s*,([^\]]*)\]')
 
 
 def sources():
-    pats = ["common/*.py", "plugins/*/bin/*", "plugins/*/hooks/*.py", "plugins/*/*/*.py", "plugins/*/doctor.py"]
+    pats = ["common/*.py", "plugins/*/bin/*", "plugins/*/hooks/*.py", "plugins/*/*/*.py", "plugins/*/doctor.py", "tests/*/*.py"]
     for pat in pats:
         for f in glob.glob(os.path.join(ROOT, pat)):
             if os.path.isfile(f) and "/lib/" not in f:
