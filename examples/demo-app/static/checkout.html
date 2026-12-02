@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Checkout - Demo Shop</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/styles.css">
+  <script src="/js/products.js" defer></script>
+  <script src="/js/app.js" defer></script>
+</head>
+<body data-page="checkout">
+  <a class="visually-hidden" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container">
+      <a class="brand" href="/">
+        <svg class="brand-mark" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="#1f6f5c"/>
+          <path d="M12.5 13v-1.5a3.5 3.5 0 0 1 7 0V13" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+          <path d="M9 13h14l-1.4 10.3a2 2 0 0 1-2 1.7h-7.2a2 2 0 0 1-2-1.7z" fill="#fff"/>
+        </svg>
+        Demo Shop
+      </a>
+      <nav class="nav" aria-label="Main">
+        <a href="/" data-nav="shop">Shop</a>
+        <a href="/reports" data-nav="reports">Reports</a>
+        <a href="/cart" class="cart-link" data-nav="cart" aria-label="Cart">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 8h14l-1.2 11.1a2 2 0 0 1-2 1.9H8.2a2 2 0 0 1-2-1.9z"/>
+            <path d="M9 8V7a3 3 0 0 1 6 0v1"/>
+          </svg>
+          <span class="cart-label">Cart</span>
+          <span class="cart-count num" data-count="0">0</span>
+        </a>
+      </nav>
+    </div>
+  </header>
+  <main id="main">
+    <div class="container">
+      <div class="page-head">
+        <h1>Checkout</h1>
+      </div>
+      <div id="checkout" class="layout-2">
+        <form id="checkout-form" class="panel" novalidate>
+          <div id="form-alert" class="form-alert" role="alert" hidden></div>
+          <section class="form-section">
+            <h2>Contact</h2>
+            <div class="fields">
+              <div class="field">
+                <label for="email">Email</label>
+                <input id="email" name="email" type="email" autocomplete="email" placeholder="you@example.com" aria-describedby="email-error">
+                <span id="email-error" class="error"></span>
+              </div>
+            </div>
+          </section>
+          <section class="form-section">
+            <h2>Delivery</h2>
+            <div class="fields">
+              <div class="field">
+                <label for="name">Full name</label>
+                <input id="name" name="name" autocomplete="name" aria-describedby="name-error">
+                <span id="name-error" class="error"></span>
+              </div>
+              <div class="field">
+                <label for="address">Street address</label>
+                <input id="address" name="address" autocomplete="street-address" aria-describedby="address-error">
+                <span id="address-error" class="error"></span>
+              </div>
+              <div class="field third">
+                <label for="city">City</label>
+                <input id="city" name="city" autocomplete="address-level2" aria-describedby="city-error">
+                <span id="city-error" class="error"></span>
+              </div>
+              <div class="field third pair">
+                <label for="postcode">Postcode</label>
+                <input id="postcode" name="postcode" autocomplete="postal-code" aria-describedby="postcode-error">
+                <span id="postcode-error" class="error"></span>
+              </div>
+              <div class="field third pair">
+                <label for="country">Country</label>
+                <select id="country" name="country" autocomplete="country-name" aria-describedby="country-error">
+                  <option value="">Choose</option>
+                  <option>Australia</option>
+                  <option>Canada</option>
+                  <option>France</option>
+                  <option>Germany</option>
+                  <option>Japan</option>
+                  <option>Netherlands</option>
+                  <option>New Zealand</option>
+                  <option>Singapore</option>
+                  <option>United Kingdom</option>
+                  <option>United States</option>
+                </select>
+                <span id="country-error" class="error"></span>
+              </div>
+            </div>
+          </section>
+          <section class="form-section">
+            <h2>Payment</h2>
+            <p class="demo-hint">This is a demo: nothing is charged. Use card <strong class="num">4242 4242 4242 4242</strong>, any future expiry and any CVC.</p>
+            <div class="fields">
+              <div class="field">
+                <label for="card">Card number</label>
+                <input id="card" name="card" inputmode="numeric" autocomplete="cc-number" placeholder="1234 1234 1234 1234" aria-describedby="card-error">
+                <span id="card-error" class="error"></span>
+              </div>
+              <div class="field half">
+                <label for="expiry">Expiry</label>
+                <input id="expiry" name="expiry" inputmode="numeric" autocomplete="cc-exp" placeholder="MM/YY" aria-describedby="expiry-error">
+                <span id="expiry-error" class="error"></span>
+              </div>
+              <div class="field half">
+                <label for="cvc">CVC</label>
+                <input id="cvc" name="cvc" inputmode="numeric" autocomplete="cc-csc" placeholder="123" aria-describedby="cvc-error">
+                <span id="cvc-error" class="error"></span>
+              </div>
+            </div>
+          </section>
+          <section class="form-section">
+            <button id="place-order" class="btn btn-primary btn-block" type="submit">Place order</button>
+          </section>
+        </form>
+        <aside id="checkout-summary" class="panel sticky">
+          <h2>Order summary</h2>
+        </aside>
+      </div>
+    </div>
+  </main>
+  <footer class="site-footer">
+    <div class="container">Demo Shop is a made-up store for demos and browser tests. Nothing here is for sale.</div>
+  </footer>
+</body>
+</html>
