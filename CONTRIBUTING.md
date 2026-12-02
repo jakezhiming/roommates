@@ -26,8 +26,8 @@ and the `claude` CLI for plugin validation.
 To run one module's tests while you work:
 
 ```sh
-uv run --no-project --with pytest python -m pytest tests/guards
-uv run --no-project --with pytest --python 3.9 python -m pytest tests/guards
+uv run --no-project --with-requirements requirements-dev.txt python -m pytest tests/guards -n 4
+uv run --no-project --with-requirements requirements-dev.txt --python 3.9 python -m pytest tests/guards
 ```
 
 ## The shared library
