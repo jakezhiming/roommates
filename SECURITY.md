@@ -6,16 +6,20 @@ it.
 
 ## Reporting a vulnerability
 
-Please don't open a public issue. Report it privately through GitHub's security advisories:
-[Report a vulnerability](https://github.com/jakezhiming/roommates/security/advisories/new)
-(the Security tab of the repo).
+Please don't open a public issue. Report it privately with GitHub's private vulnerability
+reporting: the **Report a vulnerability** button on the repo's Security tab, or
+[this direct link](https://github.com/jakezhiming/roommates/security/advisories/new).
 
 Include the plugin and its version, your OS (Linux, macOS or WSL2), your Claude Code version, the
 steps to reproduce, and what an attacker gets out of it. This is a one-person project, so expect
 a reply in days rather than hours. Once a fix is out I'll publish the advisory and credit you
 unless you'd rather I didn't.
 
-Only the latest release gets fixes.
+## Supported versions
+
+Fixes go into the latest release on the
+[Releases page](https://github.com/jakezhiming/roommates/releases). Older releases don't get
+security fixes; update to the latest.
 
 ## In scope
 

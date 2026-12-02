@@ -2,21 +2,80 @@
 
 All notable changes to roommates are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
-[Semantic Versioning](https://semver.org/spec/v2.0.0.html). Until 1.0, a minor version may change
-config keys or CLI flags; each such change is called out under **Changed**.
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html). A change to a config key or a CLI
+flag is called out under **Changed**.
 
 ## [Unreleased]
 
-### Added
+The first release: a marketplace of seven Claude Code plugins.
 
-- A marketplace with seven plugins: `roommates`, `roommates-browser`, `roommates-guards`,
-  `roommates-memory`, `roommates-dev`, `roommates-sessions` and `roommates-prompt-lint`.
-- The shared library (`common/roommates_common.py`), vendored into each plugin by
-  `scripts/sync-common`.
-- CI on Linux and macOS with Python 3.9 and 3.12: lint, tests, browser tests, plugin validation
-  and a Markdown link check.
-- `scripts/check` runs the same checks locally; `scripts/check-links` checks Markdown links and
-  anchors.
-- Demo Shop, a small local web app in `examples/demo-app/` for demos and browser tests.
+### `roommates` (core)
+
+- `/roommates:setup`, which checks dependencies, writes the config, links the CLIs and installs
+  the services you pick, asking before each step.
+- `roommates doctor`: every installed plugin's checks plus the cross-plugin ones (config keys,
+  shims, services), with `--json`.
+- `roommates config init | show | validate | edit | path`: one commented config file stitched
+  from every plugin, checked by the same parser the plugins use on Python 3.9.
+- `roommates link`: shims in `~/.local/bin` that survive plugin updates.
+- `roommates services`: plugins' background jobs as systemd user units or launchd agents.
+
+### `roommates-browser`
+
+- `browser-up` starts a dedicated Chrome (own profile, CDP port, flags that keep background
+  windows rendering) on Linux, macOS and WSL2.
+- `browser-mcp` installs a pinned `@playwright/mcp` and runs one shared HTTP server for every
+  session.
+- `browser-lock`: a window per session under a lease, a lock the human can take over, narration
+  in the pill (`say`), and an action cursor.
+- A `SessionEnd` hook that frees the session's window, and the `browser` skill.
+
+### `roommates-guards`
+
+- `self-match-guard`: denies a `pgrep -f` / `pkill -f` whose pattern matches its own shell, with
+  the fixed command.
+- `agent-model-nudge`: asks a read-only helper to run on the cheaper model, once.
+- `write-guard`: asks or denies on commands that match your rules; off by default, fails closed.
+- `context-nudge`: past a context size, reminds the agent to offer a handoff.
+
+### `roommates-memory`
+
+- `heavy-cmd-guard`: caps jest and vitest workers, denies process fan-outs, holds heavy commands
+  until RAM allows, and books their memory so two sessions can't spend the same gigabytes.
+- `mem-watch`: warns, stops idle sessions, and as a last resort stops the biggest agent job.
+- `stop-idle-sessions`: stops idle Claude Code sessions; the chats stay resumable.
+- An earlyoom template for Linux.
+
+### `roommates-dev`
+
+- `dev-server`: runs dev servers with port ownership; refuses a taken port and names its owner.
+- `test-pg`: a throwaway Postgres per session in Docker or Podman, in RAM, with migrations.
+- `pg-mcp`: one shared Postgres MCP server per database, read-only by default.
+- The `dev-servers` skill.
+
+### `roommates-sessions`
+
+- `session-digest` and the `pickup` skill: a budgeted digest of an old session.
+- `handoff-save` and the `handoff` skill: a short prompt for a fresh session.
+- `worktree-sweep`: removes worktrees that are clean, pushed, unused and quiet, never with
+  `--force`.
+- `worktree-move` and the `to-worktree` / `to-checkout` skills: move uncommitted work without
+  the shared `git stash`.
+
+### `roommates-prompt-lint`
+
+- `prompt-budget` and the `prompt-lint` skill: measures what every session loads against
+  budgets, flags duplicated lines and broken `@imports`, exits 1 when over (for CI).
+
+### Repo
+
+- CI: tests on Linux and macOS with Python 3.9 and 3.12, the browser's Node tests in headless
+  Chromium, plugin validation, ruff, shellcheck and a Markdown link check.
+- `scripts/check` runs the same checks locally; `scripts/sync-common` vendors the shared library
+  into each plugin.
+- Demo Shop (`examples/demo-app/`), a small local web app for the guide, demos and browser
+  tests.
+- `scripts/record-demo/`, which records the README's GIF and screenshots in a container.
+- Benchmarks in `bench/` for every number in the docs.
 
 [Unreleased]: https://github.com/jakezhiming/roommates/commits/main
