@@ -1,0 +1,9 @@
+# roommates (core): every key is optional; the values shown are the defaults.
+
+[general]
+# How desktop notifications reach you: auto | notify-send | osascript | wsl-toast | none.
+# auto picks osascript on macOS, a Windows toast on WSL, and notify-send on Linux.
+notify = "auto"
+# Where `roommates link` writes its shims. Services run the CLIs from here, and it should be on
+# your PATH so your own terminal finds them too.
+bin_dir = "~/.local/bin"
