@@ -142,6 +142,14 @@ def test_config_checks(env):
     assert "  fail config: ~/.config/roommates/config.toml doesn't parse" in r.stdout
 
 
+def test_keys_of_plugins_not_installed_are_one_line(env):
+    plugin(env, "roommates-alpha", OK, example="[alpha]\n# port = 1\n")
+    env.write_config("[alpha]\nport = 2\n[browser]\ncdp_port = 1\nmcp_port = 2\n[dev]\nx = 1\n")
+    r = env.run("doctor")
+    assert "warn config" not in r.stdout
+    assert "  ok config keys: not checked, [browser]: roommates-browser not installed; [dev]: roommates-dev not installed" in r.stdout
+
+
 def test_cross_checks_in_process(env, monkeypatch):
     """Shims and services show up under the core plugin."""
     import roommates_common as rc

@@ -89,10 +89,10 @@ def core_checks(plugins: list, cfg: dict | None, sch: core_config.Schema, schema
     out = [("warn", "config examples", p) for p in schema_problems]
     if cfg is None:
         return out
-    unknown = core_config.unknown_keys(cfg, sch)
-    for k in unknown:
-        out.append(("warn", "config", f"{k}: no installed plugin reads it (a typo, or a plugin that isn't installed)"))
-    if not unknown and cfg:
+    warnings, notes = core_config.unknown_report(cfg, sch)
+    out += [("warn", "config", w) for w in warnings]
+    out += [("ok", "config keys", n) for n in notes]
+    if cfg and not warnings and not notes:
         out.append(("ok", "config keys", "every key is read by an installed plugin"))
     try:
         d = core_shims.bin_dir(cfg)

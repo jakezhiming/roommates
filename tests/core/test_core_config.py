@@ -88,7 +88,7 @@ def test_real_examples_stitch_cleanly():
     assert "roommates" in examples and len(examples) >= 2
     sch, problems = cc.schema(plugins)
     assert problems == []
-    errors, warnings, _ = cc.validate_text(text, sch)
+    errors, warnings, _, _ = cc.validate_text(text, sch)
     assert errors == [] and warnings == []
     tomllib = pytest.importorskip("tomllib")
     assert tomllib.loads(text) == cfg
@@ -168,7 +168,7 @@ def test_init_broken_example(env, cli):
 )
 def test_validate_errors(plugins, text, needle):
     sch, _ = cc.schema(plugins)
-    errors, _, _ = cc.validate_text(text, sch)
+    errors, _, _, _ = cc.validate_text(text, sch)
     assert any(needle in e for e in errors), errors
 
 
@@ -181,7 +181,7 @@ def test_validate_accepts_lenient_types(plugins):
 def test_validate_python39_only_syntax(plugins):
     pytest.importorskip("tomllib")
     sch, _ = cc.schema(plugins)
-    errors, _, _ = cc.validate_text('[alpha]\nmode = """\nslow"""\n', sch)
+    errors, _, _, _ = cc.validate_text('[alpha]\nmode = """\nslow"""\n', sch)
     assert errors and "Python 3.9's parser can't read it" in errors[0]
 
 
@@ -198,6 +198,54 @@ def test_validate_cli(env, plugins, cli, tmp_path):
     other.write_text("[beta]\nlimit = []\n")
     code, out, _ = cli("config", "validate", str(other))
     assert code == 1 and "error beta.limit must be a number" in out and "1 error(s)" in out
+
+
+def test_validate_with_only_the_core_installed(env, cli):
+    """A fresh HOME: the full stitched config, validated before any other plugin is installed,
+    gives one note instead of a warning per key."""
+    code, _, err = cli("config", "init", "--from-checkout")
+    assert code == 0, err
+    code, out, _ = cli("config", "validate")
+    assert code == 0
+    assert [ln for ln in out.splitlines() if ln.startswith("warn ")] == []
+    notes = [ln for ln in out.splitlines() if ln.startswith("note ")]
+    assert len(notes) == 1
+    assert notes[0] == (
+        "note only the core roommates plugin is installed, so [hooks] heavy-cmd-guard, [memory], [sessions] weren't checked; "
+        "in a repo checkout, add --from-checkout to check against its plugins"
+    )
+    assert out.strip().endswith(": valid")
+    code, out, _ = cli("config", "validate", "--from-checkout")
+    assert code == 0 and out.strip().endswith(": valid") and "note " not in out
+
+
+def test_validate_warns_only_for_installed_plugins(env, plugins, cli):
+    env.write_config(
+        "[hooks]\nwrite-guard = true\nbeta-guard = true\n"
+        "[memory]\ntypo_key = 1\n[browser]\ncdp_port = 1\n[dev]\nx = 1\n[test_pg]\nmigrate = 'm'\n[browsr]\ncdp_port = 2\n"
+    )
+    code, out, _ = cli("config", "validate")
+    assert code == 0
+    warns = [ln for ln in out.splitlines() if ln.startswith("warn ")]
+    assert warns == [
+        "warn browsr.cdp_port: no installed plugin reads it (a typo, or a plugin that isn't installed)",
+        "warn memory.typo_key: no installed plugin reads it (a typo, or a plugin that isn't installed)",
+    ]
+    assert (
+        "note not checked, [browser]: roommates-browser not installed; [hooks] write-guard: roommates-guards not installed; "
+        "[dev], [test_pg]: roommates-dev not installed"
+    ) in out
+    assert out.strip().endswith("valid, 2 warning(s)")
+
+
+def test_owner_maps_match_the_real_examples():
+    for p in cp.from_dir(os.path.join(ROOT, "plugins"), "checkout"):
+        sch = cc.Schema()
+        sch.add_example(p.example() or "", p.name)
+        for key in sch.known:
+            if key == "hooks":
+                continue
+            assert cc.owner_of(key) == p.name, f"{p.name}/config.example.toml: {key} maps to {cc.owner_of(key)}"
 
 
 def test_show(env, plugins, cli, monkeypatch):

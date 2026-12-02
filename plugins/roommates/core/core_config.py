@@ -56,6 +56,7 @@ class Schema:
         self.known: set = set()  # dotted keys and tables
         self.arrays: set = set()  # dotted names of arrays of tables ([[x]]): any keys inside
         self.owner: dict = {}  # dotted key -> plugin name
+        self.plugins: set = set()  # names of the plugins whose examples were read
 
     def add_example(self, text: str, plugin: str = "") -> None:
         parsed = rc.parse_toml(text)
@@ -116,6 +117,7 @@ def _parent(key: str) -> str:
 def schema(plugins: list) -> tuple:
     """(Schema, [problems]) from every plugin's config.example.toml."""
     s = Schema()
+    s.plugins = {p.name for p in plugins}
     problems = []
     for p in plugins:
         text = p.example()
@@ -265,17 +267,77 @@ def _type_ok(v, default) -> bool:
     return True
 
 
+# Which plugin reads each top-level table and each [hooks] switch. A key whose plugin isn't
+# installed is then summarised once instead of reported as a typo. The tests check these maps
+# against the plugins' config.example.toml files.
+TABLE_OWNERS = {
+    "general": "roommates",
+    "browser": "roommates-browser",
+    "guards": "roommates-guards",
+    "memory": "roommates-memory",
+    "dev": "roommates-dev",
+    "dev_server": "roommates-dev",
+    "test_pg": "roommates-dev",
+    "sessions": "roommates-sessions",
+    "prompt_lint": "roommates-prompt-lint",
+}
+HOOK_OWNERS = {
+    "browser-session-end": "roommates-browser",
+    "self-match-guard": "roommates-guards",
+    "agent-model-nudge": "roommates-guards",
+    "context-nudge": "roommates-guards",
+    "write-guard": "roommates-guards",
+    "heavy-cmd-guard": "roommates-memory",
+}
+
+
+def owner_of(key: str) -> str | None:
+    """The roommates plugin that reads `key` (installed or not), or None for a key no plugin
+    reads."""
+    top, _, rest = key.partition(".")
+    if top == "hooks":
+        return HOOK_OWNERS.get(rest)
+    return TABLE_OWNERS.get(top)
+
+
+def unknown_report(cfg: dict, sch: Schema) -> tuple:
+    """(warnings, notes) about keys no installed plugin reads. A key that no plugin claims, or
+    whose plugin is installed, is likely a typo: one warning each. Keys for plugins that aren't
+    installed can't be checked: one note for all of them."""
+    warnings, missing = [], {}  # plugin -> [table labels]
+    for key in sorted(k for k in flatten(cfg) if not sch.is_known(k)):
+        owner = owner_of(key)
+        if owner and owner not in sch.plugins:
+            top, _, rest = key.partition(".")
+            label = f"[hooks] {rest}" if top == "hooks" else f"[{top}]"
+            if label not in missing.setdefault(owner, []):
+                missing[owner].append(label)
+        elif key.startswith("hooks."):
+            warnings.append(f"{key}: no installed plugin has a hook named {key[6:]!r}")
+        else:
+            warnings.append(f"{key}: no installed plugin reads it (a typo, or a plugin that isn't installed)")
+    notes = []
+    by_plugin = sorted(missing.items(), key=lambda kv: cp.order_key(kv[0]))
+    if missing and not sch.plugins - {cp.CORE}:
+        hint = "; in a repo checkout, add --from-checkout to check against its plugins" if cp.is_checkout() else ""
+        tables = ", ".join(t for _, ts in by_plugin for t in ts)
+        notes.append(f"only the core roommates plugin is installed, so {tables} weren't checked{hint}")
+    elif missing:
+        notes.append("not checked, " + "; ".join(f"{', '.join(ts)}: {p} not installed" for p, ts in by_plugin))
+    return warnings, notes
+
+
 def validate_text(text: str, sch: Schema) -> tuple:
-    """(errors, warnings, parsed or None)."""
+    """(errors, warnings, parsed or None, notes)."""
     try:
         cfg = rc.parse_toml_subset(text)
     except rc.TomlError as e:
         try:
             rc.parse_toml(text)
         except rc.TomlError:
-            return [f"not valid TOML: {e}"], [], None
-        return [f"valid TOML, but Python 3.9's parser can't read it ({e}); the plugins would fail on macOS's python3"], [], None
-    errors, warnings = [], []
+            return [f"not valid TOML: {e}"], [], None, []
+        return [f"valid TOML, but Python 3.9's parser can't read it ({e}); the plugins would fail on macOS's python3"], [], None, []
+    errors = []
     flat = flatten(cfg)
     gen = cfg.get("general", {})
     if isinstance(gen, dict):
@@ -293,18 +355,10 @@ def validate_text(text: str, sch: Schema) -> tuple:
     for key, v in sorted(flat.items()):
         if key.startswith(("general.notify", "general.bin_dir", "hooks.")):
             continue
-        if not sch.is_known(key):
-            warnings.append(f"{key}: no installed plugin reads it (a typo, or a plugin that isn't installed)")
-        elif key in sch.defaults and not _type_ok(v, sch.defaults[key]):
+        if sch.is_known(key) and key in sch.defaults and not _type_ok(v, sch.defaults[key]):
             errors.append(f"{key} must be {_type_name(sch.defaults[key])} like its default ({_toml(sch.defaults[key])}), not {_toml(v)}")
-    for key in sorted(k for k in flat if k.startswith("hooks.")):
-        if not sch.is_known(key):
-            warnings.append(f"{key}: no installed plugin has a hook named {key[6:]!r}")
-    return errors, warnings, cfg
-
-
-def unknown_keys(cfg: dict, sch: Schema) -> list:
-    return sorted(k for k in flatten(cfg) if not sch.is_known(k))
+    warnings, notes = unknown_report(cfg, sch)
+    return errors, warnings, cfg, notes
 
 
 def _toml(v) -> str:
