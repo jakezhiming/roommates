@@ -2,7 +2,8 @@
 """browser-mcp: run the one Playwright MCP server every Claude Code session shares.
 
 It runs the pinned @playwright/mcp over HTTP on localhost, attached over CDP to the dedicated
-Chrome (browser-up), with roommates' overlay (--init-script) and init page (--init-page) loaded.
+Chrome (browser-up), with roommates' init page (--init-page) loaded; it puts the overlay into
+every page, in an isolated world the page's own scripts can't reach.
 The plugin's .mcp.json points every session at it. Normally the roommates-browser-mcp service
 runs it (`roommates services install`); run it by hand to debug.
 
@@ -85,8 +86,6 @@ def server_command(s: dict, node: str, extra: list) -> tuple:
         rc.cache_dir("playwright"),
         "--caps",
         "devtools",
-        "--init-script",
-        os.path.join(browser, "overlay.js"),
         "--init-page",
         os.path.join(browser, "init-page.js"),
         *s["mcp_args"],

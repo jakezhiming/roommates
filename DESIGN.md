@@ -234,7 +234,8 @@ human watching**:
    records the lease. Dead sessions' windows are closed by the next `lock`, and by the
    `SessionEnd` hook.
 3. **A view-only lock with a pill.** The overlay is drawn inside the page rather than as a
-   desktop window on top, so it works anywhere Chrome runs. The init script draws a thin frame and a draggable pill in a
+   desktop window on top, so it works anywhere Chrome runs. The init page loads it into an isolated world of each page,
+   where page scripts can't reach it, and it draws a thin frame and a draggable pill in a
    closed shadow root. While the session holds the lock, the page ignores the human's mouse,
    wheel and keys; the pill's "Take control" hands the window to the human, "Hand back" returns
    it. The page learns its own window's state through a binding the init page exposes from the MCP

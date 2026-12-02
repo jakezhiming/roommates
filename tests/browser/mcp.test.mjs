@@ -65,8 +65,8 @@ describe('the real Playwright MCP over HTTP', { skip }, () => {
     await b.call('browser_navigate', { url: `${fx.url}/page.html` });
     humanA = await rawPage(chrome.url, readLease(E.env, 'aaaaaaaa').target);
     humanB = await rawPage(chrome.url, readLease(E.env, 'bbbbbbbb').target);
-    await waitFor(async () => (await stateA('window.__roommates?.info().shield')) === true, { what: 'A locked' });
-    await waitFor(async () => (await stateB('window.__roommates?.info().shield')) === true, { what: 'B locked' });
+    await waitFor(async () => (await humanA.overlay('window.__roommates?.info().shield')) === true, { what: 'A locked' });
+    await waitFor(async () => (await humanB.overlay('window.__roommates?.info().shield')) === true, { what: 'B locked' });
   });
 
   after(async () => {
@@ -112,7 +112,7 @@ describe('the real Playwright MCP over HTTP', { skip }, () => {
   });
 
   it('keeps the human out of the same page meanwhile', async () => {
-    await waitFor(async () => (await stateA('window.__roommates.info().shield')) === true, { what: 'the shield back' });
+    await waitFor(async () => (await humanA.overlay('window.__roommates.info().shield')) === true, { what: 'the shield back' });
     const before = await stateA('JSON.stringify(window.seen)');
     const r = await stateA("(() => { const b = document.querySelector('#btn').getBoundingClientRect(); return [b.x + b.width / 2, b.y + b.height / 2]; })()");
     await humanA.click(r[0], r[1]);
@@ -126,18 +126,24 @@ describe('the real Playwright MCP over HTTP', { skip }, () => {
     assert.doesNotMatch(snap.text, /Take control|Claude is driving|demo: checkout flow/);
     const shot = await a.call('browser_take_screenshot', { type: 'png' });
     assert.ok(shot.content.some((c) => c.type === 'image'), 'an image came back');
-    assert.equal(await stateA('window.__roommates.info().hide'), false, 'shown again after the screenshot');
+    assert.equal(await humanA.overlay('window.__roommates.info().hide'), false, 'shown again after the screenshot');
+  });
+
+  it('keeps the overlay out of reach of the page\'s own scripts', async () => {
+    // browser_evaluate runs in the page's world, like any page script.
+    const { text } = await a.call('browser_evaluate', { function: '() => [typeof window.__roommates, typeof window.__roommatesBrowser].join()' });
+    assert.match(text, /undefined,undefined/);
   });
 
   it('keeps each session in its own window', async () => {
     await b.call('browser_click', { target: '#btn', element: 'Press me' });
     assert.equal(await stateB("document.querySelector('#clicks').textContent"), '1');
     assert.equal(await stateA("document.querySelector('#clicks').textContent"), '4');
-    assert.equal(await stateB('window.__roommates.info().title'), 'demo: settings page');
+    assert.equal(await humanB.overlay('window.__roommates.info().title'), 'demo: settings page');
   });
 
   it('flips the lease from the pill once, though two connections see the click', async () => {
-    const info = await stateA('window.__roommates.info()');
+    const info = await humanA.overlay('window.__roommates.info()');
     await humanA.click(info.button.x + info.button.width / 2, info.button.y + info.button.height / 2);
     await waitFor(() => readLease(E.env, 'aaaaaaaa')?.state === 'unlocked', { what: 'A unlocked by the pill' });
     assert.equal(readLease(E.env, 'aaaaaaaa').state_by, 'human');

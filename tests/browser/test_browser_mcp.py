@@ -99,10 +99,11 @@ def test_print_shows_the_server_command_and_environment(env, toolchain):
         "--host localhost",
         f"--cdp-endpoint http://127.0.0.1:{env.cdp_ports[0]}",
         "--caps devtools",
-        os.path.join(PLUGIN, "browser", "overlay.js"),
         os.path.join(PLUGIN, "browser", "init-page.js"),
     ):
         assert part in cmd
+    # The overlay goes in through the init page, into an isolated world, not as a page script.
+    assert "--init-script" not in cmd and "overlay.js" not in cmd
     assert cmd.endswith("--console-level error")
 
 

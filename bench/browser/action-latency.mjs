@@ -1,7 +1,7 @@
 // Added latency per action from roommates' input wrapper and overlay.
 //
 // One headless Chromium, one local fixture page, roommates loaded the way the MCP loads it
-// (overlay.js as an init script, init-page.js for every page). The page's window is leased by
+// (init-page.js for every page, which loads overlay.js). The page's window is leased by
 // browser-lock, and the bench switches between two states of that same page:
 //   locked     the lease is there: the overlay is drawn and every action lifts and restores the
 //              shield (one awaited CDP round trip, one that isn't awaited)
@@ -20,8 +20,8 @@ import { renameSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import {
-  HERE, INIT_PAGE, OVERLAY, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, pageForTarget, readLease,
-  sleep, tempEnv, waitFor,
+  HERE, INIT_PAGE, WORLD, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, overlayEval, pageForTarget,
+  rawPage, readLease, sleep, tempEnv, waitFor,
 } from '../../tests/browser/helpers.mjs';
 
 const BLOCKS = Number(process.argv[2] || 6); // per state; 10 actions per block (5 for MCP)
@@ -81,19 +81,21 @@ try {
   const initPage = createRequire(import.meta.url)(INIT_PAGE).default;
   const browser = await chromium.connectOverCDP(chrome.url);
   const ctx = browser.contexts()[0];
-  await ctx.addInitScript({ path: OVERLAY });
   ctx.on('page', (p) => initPage({ page: p }));
   await Promise.all(ctx.pages().map((p) => initPage({ page: p })));
   if (browserLock(E.env, SESSION, 'lock').code !== 0) throw new Error('lock failed');
   const page = await pageForTarget(ctx, readLease(E.env, KEY).target);
+  await initPage({ page });
   await page.goto(`${fx.url}/page.html`);
-  const read = () => page.evaluate(() => window.__roommates?.info().state);
+  const read = () => overlayEval(page, 'window.__roommates?.info().state');
   await waitFor(async () => (await read()) === 'locked', { what: 'locked' });
   const cdp = await ctx.newCDPSession(page);
+  const { frameTree } = await cdp.send('Page.getFrameTree');
+  const { executionContextId: contextId } = await cdp.send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: WORLD });
   const rt = [];
   for (let i = 0; i < 50; i++) {
     const t = performance.now();
-    await cdp.send('Runtime.evaluate', { expression: 'window.__roommates.hold("bench", "pass", 1)' });
+    await cdp.send('Runtime.evaluate', { expression: 'window.__roommates.hold("bench", "pass", 1)', contextId });
     rt.push(performance.now() - t);
   }
   const api = await blocks(read, 10, {
@@ -108,7 +110,7 @@ try {
   // ---- MCP browser_click ---------------------------------------------------------------------
   const port = await freePort();
   const server = spawn(process.execPath, [MCP_CLI, '--port', String(port), '--host', 'localhost', '--cdp-endpoint', chrome.url,
-    '--caps', 'devtools', '--init-script', OVERLAY, '--init-page', INIT_PAGE, '--output-dir', join(E.home, 'mcp-output')],
+    '--caps', 'devtools', '--init-page', INIT_PAGE, '--output-dir', join(E.home, 'mcp-output')],
   { env: E.env, stdio: 'ignore' });
   try {
     const url = `http://localhost:${port}/mcp`;
@@ -117,14 +119,13 @@ try {
     const list = (await c.call('browser_tabs', { action: 'list' })).text.split('\n');
     const line = list.find((l) => l.includes(readLease(E.env, KEY).marker) || l.includes('fixture: form'));
     await c.call('browser_tabs', { action: 'select', index: Number(line.match(/(\d+)/)[1]) });
-    const evalState = async () => {
-      const r = await c.call('browser_evaluate', { function: '() => window.__roommates?.info().state' });
-      return (r.text.match(/"(locked|unlocked|off)"/) || [])[1];
-    };
+    const human = await rawPage(chrome.url, readLease(E.env, KEY).target); // page scripts can't see the overlay
+    const evalState = () => human.overlay('window.__roommates?.info().state');
     await waitFor(async () => (await evalState()) === 'locked', { what: 'locked (MCP)' });
     const mcp = await blocks(evalState, 5, { 'MCP `browser_click`': () => c.call('browser_click', { target: '#btn', element: 'Press me' }) });
     rows.push(['MCP `browser_click`', mcp['no lease']['MCP `browser_click`'], mcp.locked['MCP `browser_click`']]);
     await c.close();
+    human.close();
   } finally {
     server.kill();
   }

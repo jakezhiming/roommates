@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Dev dependencies for the browser e2e tests and benchmarks (not installed with the plugin).",
   "scripts": {
-    "test": "node --test --test-concurrency=1 e2e.test.mjs mcp.test.mjs"
+    "test": "node --test --test-concurrency=1 init-page.test.mjs e2e.test.mjs mcp.test.mjs"
   },
   "devDependencies": {
     "@playwright/mcp": "0.0.86",

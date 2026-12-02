@@ -1,7 +1,7 @@
 // End-to-end tests for the lock, pill and cursor, in a real headless Chromium.
 //
-// The agent is a Playwright connection over CDP with overlay.js as an init script and
-// init-page.js called for every page, exactly as @playwright/mcp loads them. The human is a raw
+// The agent is a Playwright connection over CDP with init-page.js called for every page, exactly
+// as @playwright/mcp loads it (the init page puts overlay.js into each page's isolated world). The human is a raw
 // CDP client sending Input.* events, which no Playwright wrapper sees. Windows and leases come
 // from the real browser-lock CLI (and its cdp.mjs helper).
 //
@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import {
-  INIT_PAGE, LOCK_CLI, OVERLAY, PYTHON, browserLock, center, findChromium, fixtureServer, launchChromium, overlayInfo,
+  INIT_PAGE, LOCK_CLI, PYTHON, browserLock, center, findChromium, fixtureServer, launchChromium, overlayEval, overlayInfo,
   pageForTarget, rawPage, readLease, sleep, tempEnv, waitFor,
 } from './helpers.mjs';
 
@@ -42,7 +42,6 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
   const connectAgent = async () => {
     const b = await chromium.connectOverCDP(chrome.url);
     const c = b.contexts()[0];
-    await c.addInitScript({ path: OVERLAY });
     c.on('page', (p) => initPage({ page: p }));
     c.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()); });
     c.on('weberror', (e) => errors.push(String(e.error())));
@@ -66,6 +65,7 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
     assert.match(r.out, /roommates: demo: checkout flow \[aaaaaaaa\]/);
     const lease = readLease(E.env, KEY_A);
     page = await pageForTarget(ctx, lease.target);
+    await initPage({ page }); // the MCP waits for this before it navigates a tab
     await page.goto(`${fx.url}/page.html`);
     await waitFor(async () => (await overlayInfo(page))?.drawn, { what: 'the overlay to draw' });
     human = await rawPage(chrome.url, lease.target);
@@ -150,12 +150,13 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
   it('blocks Playwright too when no pass is held, which is why the wrapper exists', async () => {
     // A window with no lease: the init page holds no pass there. Force its overlay into the
     // locked state by hand and watch plain Playwright fail.
-    await other.evaluate(() => window.__roommates.set({ state: 'locked', wrapped: true }));
+    await overlayEval(other, "window.__roommates.set({ state: 'locked', wrapped: true })");
     await assert.rejects(other.locator('#btn').click({ timeout: 800 }), /Timeout 800ms exceeded/);
     await other.locator('#field').fill('x'); // "succeeds"...
     assert.equal(await other.locator('#field').inputValue(), ''); // ...but nothing was typed
     // Playwright scrolled about looking for a clickable spot: put the page back for later tests.
-    await other.evaluate(() => { window.__roommates.set({ state: 'off' }); scrollTo(0, 0); });
+    await overlayEval(other, "window.__roommates.set({ state: 'off' })");
+    await other.evaluate(() => scrollTo(0, 0));
   });
 
   it('draws the cursor for the agent\'s clicks and fills, not for a stream of human moves', async () => {
@@ -229,6 +230,51 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
     assert.equal((await seen()).mousedown, 0, 'pill drags never reach the page');
   });
 
+  it('keeps the overlay, its binding and the lease out of page scripts\' reach', async () => {
+    // Page script (page.evaluate runs in the page's own world) sees neither the API nor the
+    // binding, so it can't read the title, unlock itself or press Take control.
+    const tried = await page.evaluate(() => {
+      const out = [typeof window.__roommates, typeof window.__roommatesBrowser];
+      try {
+        window.__roommatesBrowser(JSON.stringify({ op: 'set', state: 'unlocked' }));
+        out.push('called');
+      } catch {
+        out.push('no binding');
+      }
+      return out;
+    });
+    assert.deepEqual(tried, ['undefined', 'undefined', 'no binding']);
+    // Nor can it press the pill with synthetic events.
+    const info = await overlayInfo(page);
+    const at = { x: info.button.x + info.button.width / 2, y: info.button.y + info.button.height / 2 };
+    await page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+        el.dispatchEvent(new PointerEvent(type, { bubbles: true, composed: true, clientX: x, clientY: y, button: 0 }));
+      }
+    }, at);
+    await sleep(600);
+    assert.equal(readLease(E.env, KEY_A).state, 'locked');
+    assert.equal((await overlayInfo(page)).state, 'locked');
+  });
+
+  it('saves a pill position only for the page\'s real origin, in range, from a small message', async () => {
+    const pillFile = join(E.env.XDG_STATE_HOME, 'roommates', 'browser-pill.json');
+    const table = () => { try { return JSON.parse(readFileSync(pillFile, 'utf8')); } catch { return {}; } };
+    const send = (msg) => overlayEval(page, `window.__roommatesBrowser(${JSON.stringify(JSON.stringify(msg))})`);
+    await send({ op: 'pos', origin: 'https://elsewhere.example', fx: 0.25, fy: 0.75 });
+    await waitFor(() => table()[fx.url]?.fx === 0.25, { what: 'the position under the page\'s own origin' });
+    assert.equal(table()['https://elsewhere.example'], undefined);
+    await send({ op: 'pos', fx: 5, fy: -1 }); // out of range
+    await send({ op: 'pos', fx: '0.9', fy: null }); // not numbers
+    await send({ op: 'pos', fx: 0.9, fy: 0.9, pad: 'x'.repeat(100000) }); // too big
+    await sleep(900); // past the write delay
+    assert.deepEqual(table()[fx.url], { fx: 0.25, fy: 0.75 });
+    await send({ op: 'pos', fx: 0.5, fy: 0 }); // back to the top centre for the next tests
+    await waitFor(() => table()[fx.url]?.fy === 0, { what: 'the position reset' });
+    await waitFor(async () => (await overlayInfo(page)).reset === null, { what: 'the pill back at the top' });
+  });
+
   it('hides the overlay from screenshots', async () => {
     await sleep(1100); // let the cursor fade
     const clip = { x: 0, y: 0, width: 60, height: 60 };
@@ -259,7 +305,7 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
   it('stops blocking when the MCP connection goes away, and recovers when it comes back', async () => {
     await agent.close();
     const raw = (expr) => human.evaluate(expr);
-    await waitFor(async () => (await raw('window.__roommates.info().state')) === 'off', { timeout: 9000, what: 'the heartbeat to go stale' });
+    await waitFor(async () => (await human.overlay('window.__roommates.info().state')) === 'off', { timeout: 9000, what: 'the heartbeat to go stale' });
     const btn = await raw("(() => { const r = document.querySelector('#btn').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()");
     const before = Number(await raw("document.querySelector('#clicks').textContent"));
     await human.click(btn.x, btn.y);
