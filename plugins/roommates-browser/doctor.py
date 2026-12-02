@@ -69,7 +69,9 @@ def checks() -> list:
         if chrome:
             add("ok", "chrome", chrome)
         else:
-            add("warn", "chrome", "no Chrome or Chromium found; install one or set [browser] chrome")
+            add("warn", "chrome", up.not_found_message())
+        if up.display_problem(s, plat, headless=False):
+            add("warn", "display", "no display: use browser-up --headless (DISPLAY and WAYLAND_DISPLAY are unset)")
     except Exception as e:  # noqa: BLE001 - a doctor check must not crash the doctor
         add("warn", "chrome", f"couldn't check: {e}")
 
