@@ -1,0 +1,43 @@
+{
+  "description": "roommates guards: self-matching pgrep/pkill, read-only helpers on the expensive model, opt-in write rules, and a context-size nudge.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Monitor",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/self_match_guard.py\" || true",
+            "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/write_guard.py\" || { echo 'roommates write guard could not run, so this command is blocked to be safe. Check python3 and run the roommates-guards doctor; ROOMMATES_DISABLE=write-guard turns the guard off.' >&2; exit 2; }",
+            "timeout": 10
+          }
+        ]
+      },
+      {
+        "matcher": "Agent|Task",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/agent_model_nudge.py\" || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/context_nudge.py\" || true",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
