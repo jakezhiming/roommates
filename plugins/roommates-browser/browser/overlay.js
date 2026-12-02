@@ -67,7 +67,8 @@
   const CSS = `
     :host { all: initial; }
     * { box-sizing: border-box; }
-    .shield { position: fixed; inset: 0; pointer-events: auto; background: transparent; cursor: not-allowed; }
+    .shield { position: fixed; inset: 0; pointer-events: none; background: transparent; }
+    .shield.up { pointer-events: auto; cursor: not-allowed; }
     .frame { position: fixed; inset: 0; pointer-events: none; border: 3px solid rgba(${ORANGE}, .9); }
     .frame.blocked { border-color: rgba(250, 204, 21, .95); }
     .pill { position: fixed; left: 0; top: 0; display: flex; align-items: center; gap: 8px; max-width: min(640px, calc(100vw - 20px));
@@ -115,7 +116,7 @@
       host.style.cssText = 'all: initial !important; position: fixed !important; inset: 0 !important; z-index: 2147483647 !important;' +
         ' pointer-events: none !important; contain: strict !important; display: block !important;';
       root = host.attachShadow({ mode: 'closed' });
-      root.innerHTML = `<style>${CSS}</style><div class="shield" hidden></div><div class="frame" hidden></div>
+      root.innerHTML = `<style>${CSS}</style><div class="shield"></div><div class="frame" hidden></div>
         <div class="pill" hidden><span class="grip"></span><span class="dot"></span>
         <span class="text"><span class="title"></span><span class="msg"></span></span>
         <button class="reset" title="Put the pill back" hidden>↺</button><button class="action"></button></div>
@@ -155,6 +156,16 @@
     return `polygon(evenodd, 0 0, 100% 0, 100% 100%, 0 100%, 0 0, ${x - 1}px ${y - 1}px, ${x + 1}px ${y - 1}px, ${x + 1}px ${y + 1}px, ${x - 1}px ${y + 1}px, ${x - 1}px ${y - 1}px)`;
   }
 
+  // Write to the DOM only what changed: render runs on every action and heartbeat, and a
+  // needless write (even of the same text) costs the page a layout, and Playwright a frame.
+  const shown = new Map();
+  const put = (key, value, apply) => {
+    if (shown.get(key) === value) return false;
+    shown.set(key, value);
+    apply(value);
+    return true;
+  };
+
   let renderTimer;
   function render() {
     clearTimeout(renderTimer);
@@ -163,25 +174,27 @@
       if (host && host.isConnected) host.remove();
       return;
     }
+    const fresh = !(host && host.isConnected);
     if (!ensure()) return;
-    const hidden = holding('hide');
-    host.style.setProperty('visibility', hidden ? 'hidden' : 'visible', 'important');
+    if (fresh) shown.clear();
+    put('visibility', holding('hide') ? 'hidden' : 'visible', (v) => host.style.setProperty('visibility', v, 'important'));
     const locked = state === 'locked';
     const blocked = locked && now() - blockedAt < 1500;
-    shield.hidden = !shieldUp();
-    if (!shield.hidden) shield.style.clipPath = shieldClip();
-    frame.hidden = !locked;
-    frame.classList.toggle('blocked', blocked);
-    pill.hidden = false;
-    pill.classList.toggle('human', !locked);
-    pill.classList.toggle('blocked', blocked);
-    pill.classList.toggle('passing', locked && holding('pass'));
-    titleEl.textContent = st.title || '';
-    msgEl.textContent = !locked ? 'You have control'
+    put('shield', shieldUp(), (up) => shield.classList.toggle('up', up)); // pointer-events only: no layout, no paint
+    if (shieldUp()) put('clip', shieldClip(), (v) => { shield.style.clipPath = v; });
+    put('frame', locked, (v) => { frame.hidden = !v; });
+    put('frameBlocked', blocked, (v) => frame.classList.toggle('blocked', v));
+    put('pill', true, () => { pill.hidden = false; });
+    put('human', !locked, (v) => pill.classList.toggle('human', v));
+    put('blocked', blocked, (v) => pill.classList.toggle('blocked', v));
+    put('passing', locked && holding('pass'), (v) => pill.classList.toggle('passing', v));
+    let resized = put('title', st.title || '', (v) => { titleEl.textContent = v; });
+    const msg = !locked ? 'You have control'
       : blocked ? 'Claude is driving this window. Take control to use it.'
         : st.say ? `Claude: ${st.say}` : 'Claude is driving this window';
-    actionBtn.textContent = locked ? 'Take control' : 'Hand back';
-    placePill();
+    resized = put('msg', msg, (v) => { msgEl.textContent = v; }) || resized;
+    resized = put('action', locked ? 'Take control' : 'Hand back', (v) => { actionBtn.textContent = v; }) || resized;
+    if (put('pos', `${pos.fx},${pos.fy}`, () => {}) || resized || fresh) placePill();
     // Re-render when the next hold or the blocked flash runs out.
     let next = Infinity;
     for (const kind of ['pass', 'hide']) for (const until of holds[kind].values()) next = Math.min(next, until + 5);
