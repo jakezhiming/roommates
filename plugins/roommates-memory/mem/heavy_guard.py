@@ -532,8 +532,12 @@ def _hold_deny(heavy: dict, avail: float, booked: float, floor: float, waited: f
 def decide(event: dict, cfg: dict, env: Env | None = None) -> dict | None:
     """The hook's output as a dict, or None to stay silent. Waits (sleeps) while a heavy command
     doesn't fit, up to `memory.wait_seconds`. The entry point has already checked that the
-    command might be heavy."""
-    if event.get("tool_name") != "Bash":
+    command might be heavy.
+
+    Bash and Monitor calls both count. hooks.json matches `Bash|Monitor`: under a plain `Bash`
+    matcher Claude Code still runs the hook for a command Monitor starts, but ignores its
+    updatedInput, so the worker cap would be announced and never applied."""
+    if event.get("tool_name") not in ("Bash", "Monitor"):
         return None
     tool_input = event.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None

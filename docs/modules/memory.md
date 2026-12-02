@@ -4,7 +4,7 @@ Several Claude Code sessions on one laptop each think they have the whole machin
 starts test runs, type checks, builds and dev servers as if nobody else were there, and memory is
 the first thing to run out. This plugin keeps them from doing that:
 
-- **heavy-cmd-guard**, a `PreToolUse` hook on every Bash call: caps test-runner workers, denies
+- **heavy-cmd-guard**, a `PreToolUse` hook on every Bash and Monitor call: caps test-runner workers, denies
   process fan-outs, holds heavy commands until there is room, and books the memory they will use.
 - **`mem-watch`**, run every minute by a timer: warns, stops idle sessions, and as a last resort
   stops the biggest job an agent started.
@@ -81,7 +81,9 @@ Two forms are denied instead, because an edit there is not safe:
 The rewrite does not set a permission decision, so the edited command still goes through your
 permission rules: a hook answering "allow" would auto-approve it and skip a prompt you may rely
 on. In auto permission mode, which reviews the command Claude wrote and can refuse an edited
-one, the hook denies with the exact command to run instead.
+one, the hook denies with the exact command to run instead. The hook matches `Bash|Monitor`:
+with a plain `Bash` matcher Claude Code still runs it for a command the Monitor tool starts,
+but ignores the rewrite.
 
 **Turn it off:** `cap_workers = false`.
 

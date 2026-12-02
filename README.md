@@ -47,7 +47,7 @@ alone is fine. Together they act like roommates who each think they live alone:
 | `roommates` | broken services and shims after a plugin update; one `doctor` for everything | none | [core](docs/modules/core.md) |
 | `roommates-browser` | sessions driving each other's tabs, and you clicking into an agent's run | `SessionEnd` only | [browser](docs/modules/browser.md) |
 | `roommates-dev` | a session testing another branch's dev server; tests sharing one database | none | [dev](docs/modules/dev.md) |
-| `roommates-memory` | parallel test runs and builds pushing the machine into swap | every Bash call | [memory](docs/modules/memory.md) |
+| `roommates-memory` | parallel test runs and builds pushing the machine into swap | every Bash and Monitor call | [memory](docs/modules/memory.md) |
 | `roommates-sessions` | abandoned worktrees; long sessions you can't hand off or pick up | none | [sessions](docs/modules/sessions.md) |
 | `roommates-guards` | self-matching `pgrep -f`, helpers on the expensive model, risky writes, long context | every Bash, Monitor and Agent call, every prompt | [guards](docs/modules/guards.md) |
 | `roommates-prompt-lint` | always-loaded CLAUDE.md, rules and skills growing past budget | none | [prompt-lint](docs/modules/prompt-lint.md) |

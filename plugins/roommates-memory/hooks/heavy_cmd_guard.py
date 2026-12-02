@@ -34,7 +34,7 @@ QUICK = re.compile(
 def might_be_heavy(event: dict, cfg: dict) -> bool:
     """False for anything the guard can't act on: not Bash, no command, or a command with none
     of the words its rules (built-in or `[[memory.heavy]]`) look for."""
-    if event.get("tool_name") != "Bash":
+    if event.get("tool_name") not in ("Bash", "Monitor"):
         return False
     tool_input = event.get("tool_input")
     command = tool_input.get("command") if isinstance(tool_input, dict) else None

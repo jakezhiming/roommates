@@ -113,6 +113,17 @@ def test_rewrite_jest_without_permission_decision(tmp_path):
     assert [b["match_key"] for b in f.env.bookings.all()] == [g.command_key("npx jest --maxWorkers=4 a.test.ts")]
 
 
+def test_rewrite_applies_to_monitor_commands(tmp_path):
+    """A test run Monitor starts gets the same cap. Under a `Bash` matcher Claude Code ignores a
+    rewrite for Monitor commands, which is why hooks.json matches Bash|Monitor."""
+    f = Fake(tmp_path)
+    ev = dict(event("npx jest a.test.ts"), tool_name="Monitor")
+    assert entry.might_be_heavy(ev, CFG)
+    h = hso(g.decide(ev, CFG, f.env))
+    assert h["updatedInput"] == {"command": "npx jest --maxWorkers=4 a.test.ts", "description": "d"}
+    assert "permissionDecision" not in h
+
+
 def test_rewrite_uses_configured_workers(tmp_path):
     out = g.decide(event("npx vitest run"), {"memory": {"jest_max_workers": 2}}, Fake(tmp_path).env)
     assert hso(out)["updatedInput"]["command"] == "npx vitest run --maxWorkers=2"
