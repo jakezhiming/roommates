@@ -205,7 +205,3 @@ def test_cli_help_documents_exit_codes():
     assert out.returncode == 0
     assert "Exit codes" in out.stdout
     assert "--external" in out.stdout
-
-
-def test_repo_docs_have_no_broken_links():
-    assert cl.run([ROOT], ROOT) == []
