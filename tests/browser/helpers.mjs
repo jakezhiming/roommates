@@ -4,6 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -46,11 +47,13 @@ export async function waitFor(fn, { timeout = 5000, interval = 25, what = 'condi
 
 export async function launchChromium(exe, extraArgs = []) {
   const dir = mkdtempSync(join(tmpdir(), 'roommates-chrome-'));
+  // Its own HOME and XDG dirs too, so Chromium's caches stay out of the real home.
+  const env = { ...process.env, HOME: join(dir, 'home'), XDG_CONFIG_HOME: join(dir, 'config'), XDG_CACHE_HOME: join(dir, 'cache'), XDG_DATA_HOME: join(dir, 'data') };
   const proc = spawn(exe, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
     '--window-size=1200,800', ...extraArgs, 'about:blank',
-  ], { stdio: 'ignore' });
+  ], { stdio: 'ignore', env });
   const portFile = join(dir, 'DevToolsActivePort');
   await waitFor(() => existsSync(portFile) && readFileSync(portFile, 'utf8').includes('\n'), { timeout: 15000, what: 'Chromium to start' });
   const port = Number(readFileSync(portFile, 'utf8').split('\n')[0]);
@@ -196,6 +199,50 @@ export async function pageForTarget(context, targetId) {
     for (const p of context.pages()) if ((await targetIdOf(p).catch(() => null)) === targetId) return p;
     return null;
   }, { timeout: 5000, what: `page for target ${targetId}` });
+}
+
+export async function freePort() {
+  const srv = net.createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  await new Promise((r) => srv.close(r));
+  return port;
+}
+
+// A minimal MCP client for the streamable HTTP transport (JSON or SSE answers).
+export async function mcpClient(url, name) {
+  let session = null;
+  let id = 0;
+  async function rpc(method, params, notification = false) {
+    const body = notification ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id: ++id, method, params };
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(session ? { 'mcp-session-id': session } : {}) },
+      body: JSON.stringify(body),
+    });
+    session ||= r.headers.get('mcp-session-id');
+    const text = await r.text();
+    if (notification) return null;
+    if (!r.ok) throw new Error(`${method}: HTTP ${r.status} ${text.slice(0, 200)}`);
+    const msgs = (r.headers.get('content-type') || '').includes('text/event-stream')
+      ? text.split('\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
+      : [JSON.parse(text)];
+    const msg = msgs.find((m) => m.id === body.id);
+    if (!msg) throw new Error(`${method}: no answer in ${text.slice(0, 200)}`);
+    if (msg.error) throw new Error(`${method}: ${msg.error.message}`);
+    return msg.result;
+  }
+  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '0' } });
+  await rpc('notifications/initialized', {}, true);
+  return {
+    async call(tool, args = {}) {
+      const res = await rpc('tools/call', { name: tool, arguments: args });
+      const text = (res.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+      if (res.isError) throw new Error(`${tool}: ${text.slice(0, 400)}`);
+      return { text, content: res.content || [] };
+    },
+    close: () => fetch(url, { method: 'DELETE', headers: { 'mcp-session-id': session } }).catch(() => {}),
+  };
 }
 
 export const overlayInfo = (page) => page.evaluate(() => window.__roommates?.info() ?? null);

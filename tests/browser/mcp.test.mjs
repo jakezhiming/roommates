@@ -10,57 +10,14 @@ import net from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import {
-  HERE, PLUGIN, PYTHON, browserLock, findChromium, fixtureServer, launchChromium, rawPage, readLease, sleep, tempEnv, waitFor,
+  HERE, PLUGIN, PYTHON, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, rawPage, readLease, sleep,
+  tempEnv, waitFor,
 } from './helpers.mjs';
 
 const exe = findChromium();
 const MCP_CLI = join(HERE, 'node_modules', '@playwright', 'mcp', 'cli.js');
 const skip = !exe ? 'no Chromium found: run `npx playwright install chromium` or set ROOMMATES_TEST_CHROME'
   : !existsSync(MCP_CLI) ? '@playwright/mcp is not installed: run `npm install` in tests/browser' : false;
-
-export async function freePort() {
-  const srv = net.createServer();
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const { port } = srv.address();
-  await new Promise((r) => srv.close(r));
-  return port;
-}
-
-// A minimal MCP client for the streamable HTTP transport (JSON or SSE answers).
-export async function mcpClient(url, name) {
-  let session = null;
-  let id = 0;
-  async function rpc(method, params, notification = false) {
-    const body = notification ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', id: ++id, method, params };
-    const r = await fetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(session ? { 'mcp-session-id': session } : {}) },
-      body: JSON.stringify(body),
-    });
-    session ||= r.headers.get('mcp-session-id');
-    const text = await r.text();
-    if (notification) return null;
-    if (!r.ok) throw new Error(`${method}: HTTP ${r.status} ${text.slice(0, 200)}`);
-    const msgs = (r.headers.get('content-type') || '').includes('text/event-stream')
-      ? text.split('\n').filter((l) => l.startsWith('data: ')).map((l) => JSON.parse(l.slice(6)))
-      : [JSON.parse(text)];
-    const msg = msgs.find((m) => m.id === body.id);
-    if (!msg) throw new Error(`${method}: no answer in ${text.slice(0, 200)}`);
-    if (msg.error) throw new Error(`${method}: ${msg.error.message}`);
-    return msg.result;
-  }
-  await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name, version: '0' } });
-  await rpc('notifications/initialized', {}, true);
-  return {
-    async call(tool, args = {}) {
-      const res = await rpc('tools/call', { name: tool, arguments: args });
-      const text = (res.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
-      if (res.isError) throw new Error(`${tool}: ${text.slice(0, 400)}`);
-      return { text, content: res.content || [] };
-    },
-    close: () => fetch(url, { method: 'DELETE', headers: { 'mcp-session-id': session } }).catch(() => {}),
-  };
-}
 
 // browser_tabs list, then select the tab whose title is the lease's marker.
 async function selectMarker(client, marker) {

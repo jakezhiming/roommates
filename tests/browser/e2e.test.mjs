@@ -33,6 +33,9 @@ const KEY_A = 'aaaaaaaa';
 describe('lock, pill and cursor in a real browser', { skip }, () => {
   let chrome, fx, E, agent, ctx, initPage, page, human, other;
   const errors = [];
+  const ENV_KEYS = ['HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ROOMMATES_BROWSER_LEASES',
+    'ROOMMATES_BROWSER_CDP_URL', 'ROOMMATES_PYTHON', 'ROOMMATES_BROWSER_ACTION_TIMEOUT_MS'];
+  const savedEnv = {};
 
   const seen = () => page.evaluate(() => ({ ...window.seen }));
   const clicks = async () => Number(await page.locator('#clicks').textContent());
@@ -51,9 +54,11 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
     chrome = await launchChromium(exe);
     fx = await fixtureServer();
     E = tempEnv(chrome.port, { ROOMMATES_BROWSER_ACTION_TIMEOUT_MS: '2000' });
-    // init-page.js reads its settings from the environment when it loads.
-    for (const k of ['HOME', 'XDG_STATE_HOME', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'ROOMMATES_BROWSER_LEASES',
-      'ROOMMATES_BROWSER_CDP_URL', 'ROOMMATES_PYTHON', 'ROOMMATES_BROWSER_ACTION_TIMEOUT_MS']) process.env[k] = E.env[k];
+    // init-page.js reads its settings from the environment when it loads (put back in after()).
+    for (const k of ENV_KEYS) {
+      savedEnv[k] = process.env[k];
+      process.env[k] = E.env[k];
+    }
     initPage = require(INIT_PAGE).default;
     ({ b: agent, c: ctx } = await connectAgent());
     const r = browserLock(E.env, A, 'lock', '--title', 'demo: checkout flow');
@@ -76,6 +81,10 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
     await fx?.close();
     await chrome?.close();
     E?.cleanup();
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
   });
 
   it('draws the frame and pill with the session title while locked', async () => {
