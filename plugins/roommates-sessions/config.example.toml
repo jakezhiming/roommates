@@ -1,0 +1,17 @@
+[sessions]
+# Directories that hold your git checkouts. worktree-sweep looks at the repos at or directly
+# under each one. Empty: the sweep does nothing until you set it (or pass --root).
+worktree_roots = []                       # e.g. ["~/code"]
+
+# Where worktrees live, relative to a repo. worktree-move creates them here.
+worktree_dir = ".claude/worktrees"
+
+# Which worktrees the sweep may remove: globs relative to each repo, or absolute paths.
+# Default: everything directly under worktree_dir.
+worktree_globs = [".claude/worktrees/*"]
+
+# Minutes with no change (files, index, HEAD) before the sweep may remove a worktree.
+sweep_min_age_minutes = 60
+
+# Size budget for a session digest's body, in characters (about 4 characters per token).
+digest_max_chars = 24000
