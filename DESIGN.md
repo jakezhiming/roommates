@@ -297,6 +297,38 @@ assumes they already share one host, and it settles the arguments over that host
 | Neon branching, PGlite | Per-branch or in-process Postgres | Building blocks. `test-pg` is the plain-Docker version for projects that already run Postgres migrations. |
 | Hook collections (hookify, claude-code-hooks-mastery, claudekit) | General-purpose hook examples and safety hooks | No resource arbitration: nothing about memory, fan-out, or the self-matching `pgrep` trap. |
 
+### Where roommates fits next to workflow stacks
+
+pstack, superpowers, the official Anthropic plugins, wshobson/agents and similar collections shape
+**how one agent thinks and works**: playbooks, principles, review loops, specialised agents. Some
+include a worktree-per-task skill. None of them arbitrates what parallel sessions share at
+runtime. roommates is the other half: it doesn't change how an agent reasons, it keeps ten of them
+from colliding on one laptop. They stack: run pstack inside each session and roommates underneath.
+The nearest peer found is agent-throttle (a machine-wide test semaphore and a worker-cap hook),
+which overlaps with the memory module only.
+
+### Why Playwright MCP and not Claude in Chrome
+
+Claude in Chrome is Anthropic's extension that drives **your own, logged-in Chrome**. It is the
+right tool for a quick look at a real site in your own session. roommates targets a different job,
+agents testing an app under development while you watch, and that job needs things the extension
+doesn't offer (checked against its docs and tool list, December 2026):
+
+- **A dedicated, resettable profile**, away from your personal logins. The extension uses yours.
+- **Many sessions at once.** Its docs promise a tab group per session, but the open issue
+  [anthropics/claude-code#15193](https://github.com/anthropics/claude-code/issues/15193) reports
+  sessions sharing one connection and navigating each other's tabs. roommates gives each session
+  its own window under a lease that dies with the session.
+- **Automation primitives**: device and viewport emulation, init scripts that survive reloads
+  (the cursor and lock overlay are one), waiting on a specific network response, video and traces.
+  The extension has a window resize, one-shot JavaScript and a 10-second wait.
+- **Where it runs.** Its docs say it isn't supported in WSL, and it needs a visible, signed-in
+  Chrome. Playwright runs on Linux, macOS, WSL2 (driving Windows Chrome over CDP) and headless CI.
+- **Access to CDP**, which is what the per-session windows, lease cleanup and lock are built on.
+
+The docs say this plainly and without knocking the extension: use it for browsing real sites as
+yourself; use roommates-browser for agents testing your app.
+
 What is new, in one line each: a shared visible browser with per-session windows, a human lock and
 narration; memory booking across sessions so they can't spend the same free RAM twice; leases that
 clean up after crashed sessions; and the budget check on what every session loads.
