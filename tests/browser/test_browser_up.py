@@ -118,7 +118,7 @@ def test_print_and_dry_run_start_nothing(env, fake_chrome):
 
 def test_chrome_that_exits_or_never_answers(env, fake_chrome):
     r = env.run("browser-up", "--wait", "5", env={"FAKE_CHROME_MODE": "exit3"})
-    assert r.returncode == 1 and "exited with code 3" in r.stderr
+    assert r.returncode == 1 and "exited with code 3" in r.stderr and "fake chrome: simulated crash" in r.stderr
     r = env.run("browser-up", "--wait", "1", env={"FAKE_CHROME_MODE": "silent"})
     assert r.returncode == 1 and "didn't answer" in r.stderr and "chrome.log" in r.stderr
 

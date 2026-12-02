@@ -197,7 +197,19 @@ def cmd_start(a, s: dict, plat: str) -> int:
         os.makedirs(profile_dir(s, plat), exist_ok=True)
     log_path = os.path.join(rc.cache_dir("browser"), "chrome.log")
     with open(log_path, "ab") as log:
+        log_start = log.tell()
         proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+    def log_tail() -> str:
+        """The last lines this start wrote to the log, so the error says why."""
+        try:
+            with open(log_path, "rb") as fh:
+                fh.seek(log_start)
+                lines = fh.read().decode("utf-8", "replace").strip().splitlines()[-5:]
+        except OSError:
+            return ""
+        return ("\n" + "\n".join("  " + x for x in lines)) if lines else ""
+
     deadline = time.time() + a.wait
     while time.time() < deadline:
         ver = bl.cdp_version(s, timeout=1)
@@ -207,14 +219,14 @@ def cmd_start(a, s: dict, plat: str) -> int:
             return 0
         code = proc.poll()
         if code not in (None, 0) and not windows_side(s, plat):
-            rc.die(f"Chrome exited with code {code} before opening {bl.cdp_url(s)}; see {log_path}")
+            rc.die(f"Chrome exited with code {code} before opening {bl.cdp_url(s)}; see {log_path}{log_tail()}")
         time.sleep(0.25)
     hint = (
         " A Chrome already running with this profile but without the debugging port swallows the start: quit it and retry."
         if not windows_side(s, plat)
         else " Under WSL2, Windows' localhost is only reachable with mirrored networking (see docs/modules/browser.md)."
     )
-    rc.die(f"Chrome didn't answer on {bl.cdp_url(s)} within {a.wait:g} s.{hint} Log: {log_path}")
+    rc.die(f"Chrome didn't answer on {bl.cdp_url(s)} within {a.wait:g} s.{hint} Log: {log_path}{log_tail()}")
     return 1
 
 

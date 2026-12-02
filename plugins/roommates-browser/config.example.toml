@@ -12,7 +12,9 @@
 # profile_dir = ""              # "" = a dedicated profile under ~/.local/share/roommates/chrome-profile
 #                               # (Windows Chrome under WSL2: %LOCALAPPDATA%\roommates\chrome-profile)
 # wsl_use_linux_chrome = false  # WSL2: start a Linux Chrome under WSLg instead of Windows Chrome
-# chrome_args = []              # extra Chrome flags, e.g. ["--window-size=1400,1000"]
+# chrome_args = []              # extra Chrome flags, e.g. ["--window-size=1400,1000"]. Add
+#                               # "--no-sandbox" only if Chrome can't start its sandbox (some
+#                               # containers); it is never passed by default.
 # node = ""                     # Node 22+ to use; "" = node on PATH, then the newest nvm install
 # mcp_dir = ""                  # where @playwright/mcp is installed; "" = ~/.local/share/roommates/playwright-mcp
 # mcp_args = []                 # extra @playwright/mcp flags, e.g. ["--console-level", "error"]

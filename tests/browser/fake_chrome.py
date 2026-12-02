@@ -19,6 +19,7 @@ def main() -> int:
             fh.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:]}) + "\n")
     mode = os.environ.get("FAKE_CHROME_MODE", "")
     if mode == "exit3":
+        sys.stderr.write("fake chrome: simulated crash\n")
         return 3
     if mode == "silent":
         time.sleep(30)
@@ -36,7 +37,18 @@ def main() -> int:
         def log_message(self, *args):
             pass
 
-    HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+    class Server(HTTPServer):
+        def server_bind(self):
+            # HTTPServer.server_bind calls socket.getfqdn(), a reverse DNS lookup that can stall
+            # for many seconds on macOS runners. A fake doesn't need a server name.
+            self.socket.bind(self.server_address)
+            self.server_address = self.socket.getsockname()
+            self.server_name, self.server_port = "localhost", self.server_address[1]
+
+    server = Server(("127.0.0.1", port), Handler)
+    sys.stderr.write(f"fake chrome: listening on 127.0.0.1:{port}\n")
+    sys.stderr.flush()
+    server.serve_forever()
     return 0
 
 

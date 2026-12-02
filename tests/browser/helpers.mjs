@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -22,6 +23,11 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // Playwright's Chromium (never the user's own Chrome or profiles).
 export function findChromium() {
   if (process.env.ROOMMATES_TEST_CHROME) return process.env.ROOMMATES_TEST_CHROME;
+  // The build `npx playwright install chromium` put there for the pinned playwright-core, if any.
+  try {
+    const p = createRequire(join(HERE, 'package.json'))('playwright-core').chromium.executablePath();
+    if (p && existsSync(p)) return p;
+  } catch {}
   const base = process.env.PLAYWRIGHT_BROWSERS_PATH || join(homedir(), '.cache', 'ms-playwright');
   if (!existsSync(base)) return null;
   const dirs = readdirSync(base).filter((d) => /^chromium-\d+$/.test(d)).sort((a, b) => +b.split('-')[1] - +a.split('-')[1]);
@@ -49,16 +55,31 @@ export async function launchChromium(exe, extraArgs = []) {
   const dir = mkdtempSync(join(tmpdir(), 'roommates-chrome-'));
   // Its own HOME and XDG dirs too, so Chromium's caches stay out of the real home.
   const env = { ...process.env, HOME: join(dir, 'home'), XDG_CONFIG_HOME: join(dir, 'config'), XDG_CACHE_HOME: join(dir, 'cache'), XDG_DATA_HOME: join(dir, 'data') };
+  // No sandbox for this throwaway headless test browser, the way Playwright's own launch() does:
+  // Ubuntu 23.10+ restricts unprivileged user namespaces, so Chromium's sandbox can't start there
+  // (CI runners included). ROOMMATES_TEST_CHROME_SANDBOX=1 keeps it.
+  const sandbox = process.env.ROOMMATES_TEST_CHROME_SANDBOX === '1' ? [] : ['--no-sandbox'];
   const proc = spawn(exe, [
     '--headless=new', '--remote-debugging-port=0', `--user-data-dir=${dir}`, '--no-first-run', '--no-default-browser-check',
     '--disable-background-timer-throttling', '--disable-renderer-backgrounding', '--disable-backgrounding-occluded-windows',
-    '--window-size=1200,800', ...extraArgs, 'about:blank',
-  ], { stdio: 'ignore', env, detached: true }); // its own process group, so close() can end every helper
+    '--window-size=1200,800', ...sandbox, ...extraArgs, 'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'], env, detached: true }); // its own process group, so close() can end every helper
+  let stderr = '';
+  proc.stderr.on('data', (d) => { stderr = (stderr + d).slice(-4000); });
+  const exited = new Promise((r) => proc.once('exit', r));
   const portFile = join(dir, 'DevToolsActivePort');
-  await waitFor(() => existsSync(portFile) && readFileSync(portFile, 'utf8').includes('\n'), { timeout: 15000, what: 'Chromium to start' });
+  try {
+    await waitFor(() => {
+      if (proc.exitCode !== null) throw new Error(`Chromium exited with code ${proc.exitCode}`);
+      return existsSync(portFile) && readFileSync(portFile, 'utf8').includes('\n');
+    }, { timeout: Number(process.env.ROOMMATES_TEST_CHROME_TIMEOUT_MS) || 30000, what: `Chromium (${exe}) to start` });
+  } catch (e) {
+    try { process.kill(-proc.pid, 'SIGKILL'); } catch {}
+    rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    throw new Error(`${e.message}\nChromium's stderr:\n${stderr.trim() || '(empty)'}`);
+  }
   const port = Number(readFileSync(portFile, 'utf8').split('\n')[0]);
   const url = `http://127.0.0.1:${port}`;
-  const exited = new Promise((r) => proc.once('exit', r));
   return {
     port, url, proc, dir,
     async close() {
