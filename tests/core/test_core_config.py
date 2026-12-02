@@ -144,8 +144,27 @@ def test_init_honours_roommates_config(env, plugins, cli, tmp_path, monkeypatch)
     monkeypatch.setenv("ROOMMATES_CONFIG", str(tmp_path / "elsewhere" / "rm.toml"))
     code, out, _ = cli("config", "path")
     assert out.strip() == str(tmp_path / "elsewhere" / "rm.toml")
-    cli("config", "init")
-    assert os.path.exists(tmp_path / "elsewhere" / "rm.toml")
+    code, out, _ = cli("config", "init")
+    assert code == 0 and os.path.exists(tmp_path / "elsewhere" / "rm.toml")
+    # secrets.env goes where every plugin reads it, not next to the custom config (often a
+    # dotfiles repo), and the output says where.
+    assert not os.path.exists(tmp_path / "elsewhere" / "secrets.env")
+    assert rc.secrets_path() == os.path.join(os.path.dirname(env.config), "secrets.env")
+    assert os.path.exists(rc.secrets_path()) and "wrote ~/.config/roommates/secrets.env (mode 600" in out
+
+
+def test_init_writes_secrets_where_roommates_secrets_says(env, plugins, cli, tmp_path, monkeypatch):
+    target = tmp_path / "private" / "rm-secrets.env"
+    monkeypatch.setenv("ROOMMATES_SECRETS", str(target))
+    code, out, _ = cli("config", "init", "--dry-run")
+    assert code == 0 and f"would write {target} (mode 600" in out
+    code, out, _ = cli("config", "init")
+    assert code == 0 and f"wrote {target} (mode 600" in out
+    assert oct(os.stat(target).st_mode & 0o777) == "0o600"
+    with open(target, "a") as fh:
+        fh.write("APP_DEV_DATABASE_URL=postgresql://x\n")
+    assert rc.load_secrets() == {"APP_DEV_DATABASE_URL": "postgresql://x"}
+    assert not os.path.exists(os.path.join(os.path.dirname(env.config), "secrets.env"))
 
 
 def test_init_broken_example(env, cli):

@@ -97,7 +97,8 @@ browser, guards, memory, dev, sessions, prompt-lint), under a header that explai
 switches and `ROOMMATES_DISABLE`. Two plugins can both document a table such as `[hooks]`; the
 stitched file holds it once, with the second plugin's lines folded into it, so the result is
 always valid TOML. It writes the file with mode 644, and an empty `secrets.env` with mode 600
-next to it if there is none. Database URLs go in `secrets.env`, never in the config.
+if there is none, in `~/.config/roommates/` even when `$ROOMMATES_CONFIG` points elsewhere
+(`$ROOMMATES_SECRETS` moves it). Database URLs go in `secrets.env`, never in the config.
 
 `validate` parses the file with the same small parser the plugins use on Python 3.9, so a file
 that only Python 3.11's `tomllib` can read (a multi-line string, say) is an error, not a surprise

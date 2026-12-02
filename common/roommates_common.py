@@ -90,6 +90,10 @@ def config_path() -> str:
 
 
 def secrets_path() -> str:
+    """The secrets file: $ROOMMATES_SECRETS, else ~/.config/roommates/secrets.env. It doesn't follow
+    $ROOMMATES_CONFIG, which often points into a dotfiles repo."""
+    if os.environ.get("ROOMMATES_SECRETS"):
+        return expand(os.environ["ROOMMATES_SECRETS"])
     return os.path.join(config_dir(), "secrets.env")
 
 
