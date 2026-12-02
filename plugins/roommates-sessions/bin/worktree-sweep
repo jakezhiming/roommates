@@ -163,7 +163,7 @@ def process_table() -> list | None:
     if not rc.which("ps") or not rc.which("lsof"):
         return None
     try:
-        ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=20, check=True).stdout
+        ps = subprocess.run(["ps", "-axwwo", "pid=,command="], capture_output=True, text=True, timeout=20, check=True).stdout
         ls = subprocess.run(["lsof", "-a", "-d", "cwd", "-Fpn"], capture_output=True, text=True, timeout=30, check=False).stdout
     except (OSError, subprocess.SubprocessError):
         return None
