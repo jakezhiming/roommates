@@ -1,0 +1,7 @@
+{
+  "name": "roommates-browser-mcp",
+  "description": "The shared Playwright MCP server every Claude Code session uses (HTTP on localhost, attached over CDP to the dedicated Chrome).",
+  "command": ["browser-mcp"],
+  "kind": "daemon",
+  "platforms": ["linux", "wsl", "macos"]
+}

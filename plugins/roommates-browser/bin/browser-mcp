@@ -158,11 +158,8 @@ def main(argv: list | None = None) -> int:
     if installed != bl.MCP_VERSION:
         if a.no_install:
             rc.die(f"@playwright/mcp {bl.MCP_VERSION} is not installed in {bl.mcp_dir(s)}: run browser-mcp --install")
-        print(
-            f"browser-mcp: @playwright/mcp {bl.MCP_VERSION} is {'not installed' if not installed else 'not the installed version (' + installed + ')'};"
-            " installing it once",
-            file=sys.stderr,
-        )
+        have = f"found {installed}" if installed else "not installed"
+        print(f"browser-mcp: @playwright/mcp {bl.MCP_VERSION} is needed ({have}); installing it once", file=sys.stderr)
         install(s, node)
     if bl.port_answers("localhost", s["mcp_port"]):
         rc.die(f"port {s['mcp_port']} is taken (is the roommates-browser-mcp service already running? browser-mcp --status)")
