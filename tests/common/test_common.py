@@ -199,3 +199,46 @@ def test_notify_none(monkeypatch):
 def test_vendored_copies_match():
     r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "sync-common"), "--check"], capture_output=True, text=True)
     assert r.returncode == 0, r.stdout
+
+
+def test_rewrite_has_no_decision_by_default(capsys):
+    rc.rewrite({"command": "a"}, {"command": "b"}, "why")
+    o = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert "permissionDecision" not in o and o["updatedInput"] == {"command": "b"}
+    rc.rewrite({"command": "a"}, {"command": "b"}, "why", decision="allow")
+    o = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert o["permissionDecision"] == "allow" and o["permissionDecisionReason"] == "why"
+
+
+def test_claude_session_registry(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+    me = os.getpid()
+    tok = rc.proc_start(me)
+    (tmp_path / "sessions" / f"{me}.json").write_text(json.dumps({"pid": me, "procStart": tok, "sessionId": "s1"}))
+    (tmp_path / "sessions" / "notes.json").write_text("{}")
+    assert rc.claude_config_dir() == str(tmp_path)
+    assert rc.claude_session_entry(me)["sessionId"] == "s1"
+    assert [e["sessionId"] for e in rc.claude_sessions()] == ["s1"]
+    if sys.platform.startswith("linux"):  # a reused pid: same number, other start time
+        (tmp_path / "sessions" / f"{me}.json").write_text(json.dumps({"pid": me, "procStart": "1", "sessionId": "s1"}))
+        assert rc.claude_session_entry(me) is None
+        assert rc.claude_sessions() == [] and len(rc.claude_sessions(live_only=False)) == 1
+
+
+def test_session_pid_finds_registered_ancestor(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLAUDE_PID", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    (tmp_path / "sessions").mkdir()
+    parent = os.getppid()
+    (tmp_path / "sessions" / f"{parent}.json").write_text(json.dumps({"pid": parent, "procStart": rc.proc_start(parent)}))
+    assert rc.session_pid() == parent
+
+
+def test_lazy_modules_import_on_use():
+    code = (
+        "import sys; sys.path.insert(0, %r); import roommates_common as rc;"
+        " print('subprocess' in sys.modules); rc.which('sh'); print('shutil' in sys.modules)"
+    )
+    r = subprocess.run([sys.executable, "-c", code % os.path.join(ROOT, "common")], capture_output=True, text=True)
+    assert r.stdout.split() == ["False", "True"], r.stderr
