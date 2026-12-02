@@ -1,0 +1,923 @@
+#!/usr/bin/env python3
+"""prompt-budget: measure what Claude Code loads into every session, against size budgets.
+
+Usage:
+  prompt-budget [PROJECT_DIR] [--json | --quiet] [--strict] [--skip RULE,...]
+
+A session started in PROJECT_DIR (default: the current directory) reads all of this before you
+type anything, and sends it again on every turn:
+
+  - the managed policy CLAUDE.md, your user CLAUDE.md and your user rules (~/.claude/rules/)
+  - CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md in PROJECT_DIR and every directory above it,
+    their .claude/rules/ (rules with a `paths:` field load later, on demand), and every file they
+    pull in with `@path` (up to 4 hops); AGENTS.md instead when there is no CLAUDE.md at all
+  - the project's auto-memory index, MEMORY.md
+  - the name and description of every skill that will be listed: yours, the project's and those of
+    enabled plugins (a skill's body loads only when it is invoked)
+
+Each one is measured against a budget from `[prompt_lint]` in the roommates config, and a few
+cheap lint rules run on top. No model calls. Token counts are bytes / 4, an estimate.
+
+Lint rules (each a warning; turn one off with --skip or `[prompt_lint.rules] <rule> = false`):
+  duplicate-line  the same line in two always-loaded files
+  long-line       a line over long_line_chars in an always-loaded file
+  home-path       /home/<name> or /Users/<name> in a file the project shares (commit)
+  skill-name      a skill whose `name:` differs from its folder name
+  no-trigger      a listed skill whose description never says when to use it
+  broken-import   an `@path` import whose file does not exist
+
+Examples:
+  prompt-budget                          the current directory
+  prompt-budget ~/code/my-project        another project
+  prompt-budget --quiet                  only what is over budget or worth a look
+  prompt-budget --json | jq .totals
+  prompt-budget --skip duplicate-line,long-line
+
+Exit codes: 0 everything within budget, 1 something over budget (with --strict, also any
+warning), 2 usage or config error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import glob
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import roommates_common as rc  # noqa: E402
+
+DEFAULTS = {
+    "user_max_bytes": 10240,
+    "project_max_bytes": 8192,
+    "rule_max_bytes": 4096,
+    "total_max_bytes": 25600,
+    "memory_max_lines": 40,
+    "memory_max_bytes": 4096,
+    "description_max_chars": 450,
+    "skill_listing_max_chars": 8000,
+    "body_max_words": 3000,
+    "long_line_chars": 400,
+    "duplicate_min_chars": 40,
+    "managed_claude_md": "",
+}
+RULES = {
+    "duplicate-line": "the same line in two always-loaded files",
+    "long-line": "a very long line in an always-loaded file",
+    "home-path": "an absolute home path in a shared project file",
+    "skill-name": "a skill whose name: differs from its folder",
+    "no-trigger": "a skill description that never says when to use it",
+    "broken-import": "an @path import whose file does not exist",
+}
+FIX = {
+    "duplicate-line": "keep the rule in one file and delete the other copies; both load every session",
+    "long-line": "split it into one rule per line, or move the detail into a skill or reference file",
+    "home-path": "use ~ or a path relative to the repo; other people's home directories differ",
+    "skill-name": "rename the folder or set `name:` to the folder name",
+    "no-trigger": "add when to use it, e.g. 'Use when the user asks to ...'",
+    "broken-import": "fix the path or remove the import; Claude Code skips it without saying so",
+}
+
+# Claude Code's own limits (see the module doc for sources).
+IMPORT_MAX_HOPS = 4
+MEMORY_LOAD_LINES = 200
+MEMORY_LOAD_BYTES = 25 * 1024
+LISTING_ENTRY_MAX = 1536
+MANAGED_DEFAULT = {"darwin": "/Library/Application Support/ClaudeCode/CLAUDE.md"}
+
+FENCE_RE = re.compile(r"^\s*(```|~~~)")
+CODE_SPAN_RE = re.compile(r"(`+).*?\1")
+IMPORT_RE = re.compile(r"(?:^|(?<=\s))@((?:\\ |\S)+)")
+EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+HOME_PATH_RE = re.compile(r"(?<![\w.~])(?:/home/|/Users/|[A-Za-z]:\\Users\\)([A-Za-z0-9._-]+)")
+HOME_PLACEHOLDERS = {"user", "username", "you", "me", "name", "example", "someone"}
+TRIGGER_RE = re.compile(
+    r"\b(?:use|run|invoke|call)\b[^.]{0,60}?\b(?:when|whenever|on|for|after|before|if)\b|\bwhen (?:the user|you|asked|someone)\b",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------------------------
+
+
+def load_settings(cfg: dict) -> tuple:
+    """(settings, errors) from the `[prompt_lint]` config section, defaults filled in."""
+    s: dict = dict(DEFAULTS)
+    s["rules"] = {r: True for r in RULES}
+    s["files"] = []
+    sec = cfg.get("prompt_lint", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(sec, dict):
+        return s, ["[prompt_lint] must be a table"]
+    errors = []
+    for k, v in sec.items():
+        if k in ("rules", "files"):
+            continue
+        if k not in DEFAULTS:
+            errors.append(f"unknown key prompt_lint.{k}")
+        elif isinstance(DEFAULTS[k], str):
+            if isinstance(v, str):
+                s[k] = v
+            else:
+                errors.append(f"prompt_lint.{k} must be a string")
+        elif isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+            s[k] = v
+        else:
+            errors.append(f"prompt_lint.{k} must be a whole number >= 0")
+    rules = sec.get("rules", {})
+    if not isinstance(rules, dict):
+        errors.append("[prompt_lint.rules] must be a table")
+        rules = {}
+    for k, v in rules.items():
+        if k not in RULES:
+            errors.append(f"unknown rule prompt_lint.rules.{k} (rules: {', '.join(RULES)})")
+        elif not isinstance(v, bool):
+            errors.append(f"prompt_lint.rules.{k} must be true or false")
+        else:
+            s["rules"][k] = v
+    files = sec.get("files", [])
+    if not isinstance(files, list):
+        errors.append("prompt_lint.files must be an array of tables ([[prompt_lint.files]])")
+        files = []
+    for i, f in enumerate(files, 1):
+        if not isinstance(f, dict) or not isinstance(f.get("path"), str) or not f.get("path"):
+            errors.append(f'prompt_lint.files entry {i} needs path = "..."')
+            continue
+        entry = {"path": f["path"]}
+        for k, v in f.items():
+            if k == "path":
+                continue
+            if k not in ("max_bytes", "max_lines", "max_chars"):
+                errors.append(f"prompt_lint.files entry {i}: unknown key {k} (max_bytes, max_lines, max_chars)")
+            elif isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                entry[k] = v
+            else:
+                errors.append(f"prompt_lint.files entry {i}: {k} must be a whole number >= 0")
+        s["files"].append(entry)
+    return s, errors
+
+
+# ---------------------------------------------------------------------------------------------
+# Paths and small readers
+# ---------------------------------------------------------------------------------------------
+
+
+def home() -> str:
+    return os.path.expanduser("~")
+
+
+def claude_dir() -> str:
+    v = os.environ.get("CLAUDE_CONFIG_DIR", "")
+    return rc.expand(v) if v else os.path.join(home(), ".claude")
+
+
+def tilde(path: str) -> str:
+    h = home().rstrip("/")
+    if h and (path == h or path.startswith(h + "/")):
+        return "~" + path[len(h) :]
+    return path
+
+
+def read_text(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
+
+
+def read_json(path: str) -> dict:
+    try:
+        d = json.loads(read_text(path))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def ancestors(path: str) -> list:
+    """`path` and every directory above it, outermost first."""
+    out = []
+    d = path
+    while True:
+        out.append(d)
+        parent = os.path.dirname(d)
+        if parent == d:
+            return out[::-1]
+        d = parent
+
+
+def worktree_root(start: str) -> str | None:
+    """The checkout that contains `start` (a linked worktree's own root), or None."""
+    for d in reversed(ancestors(start)):
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+    return None
+
+
+def repo_root(start: str) -> str | None:
+    """The main checkout of the repository that contains `start`: for a linked worktree, the
+    checkout its `.git` file points back to. Read from files, without running git."""
+    wt = worktree_root(start)
+    if not wt:
+        return None
+    dot_git = os.path.join(wt, ".git")
+    if os.path.isfile(dot_git):
+        try:
+            m = re.match(r"gitdir:\s*(.+)", read_text(dot_git).strip())
+        except OSError:
+            m = None
+        if m:
+            gitdir = m.group(1).strip()
+            if not os.path.isabs(gitdir):
+                gitdir = os.path.normpath(os.path.join(wt, gitdir))
+            common = gitdir
+            try:
+                common = os.path.normpath(os.path.join(gitdir, read_text(os.path.join(gitdir, "commondir")).strip()))
+            except OSError:
+                pass
+            if os.path.basename(common) == ".git":
+                return os.path.dirname(common)
+    return wt
+
+
+def project_slug(path: str) -> str:
+    """The folder name Claude Code uses under ~/.claude/projects/: every character that is not a
+    letter or digit becomes `-` (`/home/me/my.app` -> `-home-me-my-app`)."""
+    return re.sub(r"[^A-Za-z0-9]", "-", path)
+
+
+def settings_layers(project: str) -> list:
+    """Claude Code settings files that apply to `project`, lowest precedence first."""
+    paths = [os.path.join(claude_dir(), "settings.json")]
+    roots = []
+    for r in (repo_root(project), worktree_root(project), project):
+        if r and r not in roots:
+            roots.append(r)
+    for r in roots:
+        paths += [os.path.join(r, ".claude", "settings.json"), os.path.join(r, ".claude", "settings.local.json")]
+    return [(p, read_json(p)) for p in paths if os.path.isfile(p)]
+
+
+def merged_setting(layers: list, key: str, default=None):
+    v = default
+    for _, d in layers:
+        if key in d:
+            v = d[key]
+    return v
+
+
+# ---------------------------------------------------------------------------------------------
+# Markdown and frontmatter
+# ---------------------------------------------------------------------------------------------
+
+
+def loaded_lines(raw: str) -> list:
+    """[(line_number, line)] of what Claude Code puts in context: block-level HTML comments
+    (`<!-- ... -->` starting a line, outside fenced code) are stripped before loading."""
+    out = []
+    fence = False
+    comment = False
+    for n, line in enumerate(raw.split("\n"), 1):
+        if comment:
+            if "-->" in line:
+                comment = False
+            continue
+        if FENCE_RE.match(line):
+            fence = not fence
+        elif not fence and line.lstrip().startswith("<!--"):
+            comment = "-->" not in line
+            continue
+        out.append((n, line))
+    if out and out[-1][1] == "" and raw.endswith("\n"):
+        out.pop()  # the empty string after the final newline is not a line
+    return out
+
+
+def size_of(raw: str, lines: list) -> int:
+    text = "\n".join(line for _, line in lines)
+    if lines and raw.endswith("\n"):
+        text += "\n"
+    return len(text.encode("utf-8"))
+
+
+def _unquote(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] == "'":
+        return v[1:-1].replace("''", "'")
+    if len(v) >= 2 and v[0] == v[-1] == '"':
+        return v[1:-1].replace('\\"', '"').replace("\\n", "\n").replace("\\\\", "\\")
+    return v
+
+
+def _yaml_value(rest: str, cont: list):
+    stripped = [c.strip() for c in cont]
+    if not rest and stripped and all(c.startswith("- ") or c == "-" or not c for c in stripped):
+        return [_unquote(c[1:]) for c in stripped if c]
+    if rest[:1] in (">", "|"):
+        if rest[0] == "|":
+            return "\n".join(stripped).strip()
+        out, para = [], []
+        for c in stripped:
+            if c:
+                para.append(c)
+            elif para:
+                out.append(" ".join(para))
+                para = []
+        if para:
+            out.append(" ".join(para))
+        return "\n".join(out)
+    if rest.startswith("[") and rest.endswith("]"):
+        return [_unquote(x) for x in rest[1:-1].split(",") if x.strip()]
+    return _unquote(" ".join([rest] + [c for c in stripped if c]))
+
+
+def parse_frontmatter(text: str) -> tuple:
+    """(fields, body) from a leading `---` YAML block. Covers what SKILL.md and rule files use:
+    `key: value`, quoted strings, `>`/`|` block scalars, continuation lines and `- item` lists.
+    Values stay strings (or lists of strings)."""
+    lines = text.split("\n")
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() in ("---", "...")), None)
+    if end is None:
+        return {}, text
+    fm, body = lines[1:end], "\n".join(lines[end + 1 :])
+    fields: dict = {}
+    i = 0
+    while i < len(fm):
+        m = re.match(r"^([A-Za-z_][\w-]*):(?:\s+(.*))?$", fm[i].rstrip())
+        i += 1
+        if not m:
+            continue
+        cont = []
+        while i < len(fm) and (fm[i][:1] in (" ", "\t") or not fm[i].strip()):
+            cont.append(fm[i])
+            i += 1
+        fields[m.group(1)] = _yaml_value((m.group(2) or "").strip(), cont)
+    return fields, body
+
+
+def truthy(v) -> bool:
+    return str(v).strip().lower() in ("true", "yes", "on", "1")
+
+
+def first_paragraph(body: str) -> str:
+    for para in re.split(r"\n\s*\n", body):
+        p = para.strip()
+        if p and not p.startswith("#"):
+            return " ".join(p.split())
+    return ""
+
+
+def find_imports(lines: list) -> list:
+    """[(line_number, token)] for every `@path` outside code spans and fenced code blocks."""
+    out = []
+    fence = False
+    for n, line in lines:
+        if FENCE_RE.match(line):
+            fence = not fence
+            continue
+        if fence:
+            continue
+        for m in IMPORT_RE.finditer(CODE_SPAN_RE.sub(" ", line)):
+            out.append((n, m.group(1)))
+    return out
+
+
+def resolve_import(token: str, importer: str) -> tuple:
+    """(path, exists, looks_like_a_file) for an `@token` in `importer`."""
+    cands = [token]
+    trimmed = token.rstrip(".,;:!?)]'\"")
+    if trimmed and trimmed != token:
+        cands.append(trimmed)
+    first = None
+    for c in cands:
+        p = c.replace("\\ ", " ")
+        p = os.path.expanduser(p) if p.startswith("~") else p
+        p = os.path.normpath(p if os.path.isabs(p) else os.path.join(os.path.dirname(importer), p))
+        first = first or p
+        if os.path.isfile(p):
+            return p, True, True
+    return first, False, bool(EXT_RE.search(trimmed or token))
+
+
+# ---------------------------------------------------------------------------------------------
+# Discovery
+# ---------------------------------------------------------------------------------------------
+
+
+def _override(path: str, project: str, files: list) -> dict | None:
+    for f in files:
+        pat = f["path"]
+        pat = rc.expand(pat) if pat.startswith(("~", "/", "$")) else os.path.normpath(os.path.join(project, pat))
+        if fnmatch.fnmatch(path, pat) or os.path.realpath(path) == os.path.realpath(pat):
+            return f
+    return None
+
+
+def _md_files(d: str) -> list:
+    return sorted(p for p in glob.glob(os.path.join(d, "**", "*.md"), recursive=True) if os.path.isfile(p))
+
+
+class Scan:
+    """Everything a session in `project` loads, measured. `items` keep load order."""
+
+    def __init__(self, project: str, s: dict):
+        self.project = project
+        self.s = s
+        self.items: list = []
+        self.findings: list = []
+        self.seen: set = set()
+        self.layers = settings_layers(project)
+
+    # -- helpers ----------------------------------------------------------------------------
+
+    def finding(self, rule: str, where: str, message: str) -> None:
+        if self.s["rules"].get(rule, True):
+            self.findings.append({"rule": rule, "level": "warn", "where": where, "message": message, "fix": FIX[rule]})
+
+    def add_file(self, path: str, kind: str, what: str, loads: str, always: bool, shared: bool, budget, parent=None) -> dict | None:
+        real = os.path.realpath(path)
+        if real in self.seen or not os.path.isfile(path):
+            return None
+        self.seen.add(real)
+        try:
+            raw = read_text(path)
+        except OSError as e:
+            self.items.append(self._item(path, kind, what, loads, False, shared, None, 0, 0, note=f"unreadable: {e.strerror}"))
+            return None
+        fm, _ = parse_frontmatter(raw) if kind.endswith("rule") else ({}, raw)
+        if fm.get("paths"):
+            always, loads, what = False, "on demand, when Claude touches a file matching its paths:", what + " (paths:)"
+        lines = loaded_lines(raw)
+        ov = _override(path, self.project, self.s["files"])
+        if ov and "max_bytes" in ov:
+            budget = ov["max_bytes"]
+        it = self._item(path, kind, what, loads, always, shared, budget, size_of(raw, lines), len(lines))
+        it["_lines"] = lines
+        if parent is not None:
+            it["imported_by"] = parent["path"]
+        self.items.append(it)
+        return it
+
+    @staticmethod
+    def _item(path, kind, what, loads, always, shared, budget, nbytes, nlines, note="") -> dict:
+        return {
+            "kind": kind,
+            "what": what,
+            "path": tilde(path),
+            "abs": path,
+            "loads": loads,
+            "always": always,
+            "shared": shared,
+            "bytes": nbytes,
+            "lines": nlines,
+            "tokens": nbytes // 4,
+            "unit": "B",
+            "size": nbytes,
+            "budget": budget,
+            "status": "",
+            "note": note,
+        }
+
+    def follow_imports(self, it: dict, hops: int = 1, chain: tuple = ()) -> int:
+        """Add the files `it` imports (recursively, up to IMPORT_MAX_HOPS). Returns their bytes."""
+        total = 0
+        chain = chain + (os.path.realpath(it["abs"]),)
+        for n, token in find_imports(it["_lines"]):
+            path, exists, filey = resolve_import(token, it["abs"])
+            where = f"{it['path']}:{n}"
+            if not exists:
+                if filey:
+                    self.finding("broken-import", where, f"@{token} points to {tilde(path)}, which does not exist")
+                continue
+            real = os.path.realpath(path)
+            if real in chain:
+                it["note"] = _join(it["note"], f"import cycle at line {n} (@{token}) stopped")
+                continue
+            if hops > IMPORT_MAX_HOPS:
+                it["note"] = _join(it["note"], f"@{token} not loaded: more than {IMPORT_MAX_HOPS} import hops")
+                continue
+            sub = self.add_file(path, "import", "import", it["loads"], it["always"], it["shared"], None, parent=it)
+            if sub is None:
+                continue
+            total += sub["bytes"] + self.follow_imports(sub, hops + 1, chain)
+        return total
+
+    def add_with_imports(self, path, kind, what, loads, always, shared, budget) -> dict | None:
+        it = self.add_file(path, kind, what, loads, always, shared, budget)
+        if it is None:
+            return None
+        extra = self.follow_imports(it)
+        if extra:
+            it["size"] = it["bytes"] + extra
+            it["note"] = _join(it["note"], "size includes its imports")
+        return it
+
+    # -- discovery --------------------------------------------------------------------------
+
+    def run(self) -> Scan:
+        s, cdir = self.s, claude_dir()
+        managed = s["managed_claude_md"] or MANAGED_DEFAULT.get(sys.platform, "/etc/claude-code/CLAUDE.md")
+        self.add_with_imports(rc.expand(managed), "managed", "managed policy CLAUDE.md", "every session", True, False, None)
+        self.add_with_imports(os.path.join(cdir, "CLAUDE.md"), "user", "user CLAUDE.md", "every session", True, False, s["user_max_bytes"])
+        for p in _md_files(os.path.join(cdir, "rules")):
+            self.add_file(p, "user-rule", "user rule", "every session", True, False, s["rule_max_bytes"])
+        here = "every session in this project"
+        chain = ancestors(self.project)
+        found_claude = False
+        for d in chain:
+            for name, kind, what in (
+                ("CLAUDE.md", "project", "project CLAUDE.md"),
+                (os.path.join(".claude", "CLAUDE.md"), "project", "project .claude/CLAUDE.md"),
+                ("CLAUDE.local.md", "local", "CLAUDE.local.md"),
+            ):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    found_claude = found_claude or os.path.realpath(p) != os.path.realpath(os.path.join(cdir, "CLAUDE.md"))
+                    self.add_with_imports(p, kind, what, here, True, kind == "project", s["project_max_bytes"])
+            for p in _md_files(os.path.join(d, ".claude", "rules")):
+                self.add_file(p, "project-rule", "project rule", here, True, True, s["rule_max_bytes"])
+        if not found_claude:
+            for d in chain:
+                for name in ("AGENTS.md", os.path.join(".claude", "AGENTS.md")):
+                    p = os.path.join(d, name)
+                    if os.path.isfile(p):
+                        self.add_with_imports(p, "agents", "AGENTS.md (no CLAUDE.md found)", here, True, True, s["project_max_bytes"])
+        self.add_memory()
+        self.add_skills()
+        return self
+
+    def memory_path(self) -> tuple:
+        """(path to MEMORY.md or None, why not)."""
+        if truthy(os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "")):
+            return None, "auto memory is off (CLAUDE_CODE_DISABLE_AUTO_MEMORY)"
+        if merged_setting(self.layers, "autoMemoryEnabled", True) is False:
+            return None, "auto memory is off (autoMemoryEnabled)"
+        custom = merged_setting(self.layers, "autoMemoryDirectory")
+        if isinstance(custom, str) and custom:
+            return os.path.join(rc.expand(custom), "MEMORY.md"), ""
+        name = os.environ.get("CLAUDE_CODE_PROJECT_DIR_NAME") or project_slug(repo_root(self.project) or self.project)
+        return os.path.join(claude_dir(), "projects", name, "memory", "MEMORY.md"), ""
+
+    def add_memory(self) -> None:
+        path, _ = self.memory_path()
+        if not path or not os.path.isfile(path):
+            return
+        self.seen.add(os.path.realpath(path))
+        raw = read_text(path)
+        all_lines = list(enumerate(raw.split("\n"), 1))
+        if all_lines and all_lines[-1][1] == "" and raw.endswith("\n"):
+            all_lines.pop()
+        kept, nbytes = [], 0
+        for n, line in all_lines[:MEMORY_LOAD_LINES]:
+            b = len(line.encode("utf-8")) + 1
+            if nbytes + b > MEMORY_LOAD_BYTES:
+                break
+            kept.append((n, line))
+            nbytes += b
+        it = self._item(path, "memory", "auto-memory index", "every session in this project", True, False, None, nbytes, len(all_lines))
+        ov = _override(path, self.project, self.s["files"]) or {}
+        max_lines = ov.get("max_lines", self.s["memory_max_lines"])
+        max_bytes = ov.get("max_bytes", self.s["memory_max_bytes"])
+        it.update(unit="lines", size=len(all_lines), budget=max_lines, max_bytes=max_bytes, _lines=kept)
+        if nbytes > max_bytes:
+            it["note"] = _join(it["note"], f"{nbytes:,} B over the {max_bytes:,} B budget")
+            it["_over_bytes"] = True
+        if len(kept) < len(all_lines):
+            it["note"] = _join(it["note"], f"only the first {len(kept)} lines load; Claude Code drops the rest")
+        self.items.append(it)
+
+    def skill_files(self) -> list:
+        """[(source, plugin_name, own, path)] for every SKILL.md that will be listed."""
+        cdir = claude_dir()
+        out = []
+        for p in sorted(glob.glob(os.path.join(cdir, "skills", "*", "SKILL.md"))):
+            out.append(("user skill", "", True, p))
+        for p in sorted(glob.glob(os.path.join(cdir, "skills", "synced", "*", "SKILL.md"))):
+            out.append(("synced skill", "", True, p))
+        top = worktree_root(self.project) or self.project
+        for d in ancestors(self.project):
+            if d == top or d.startswith(top.rstrip("/") + "/"):
+                for p in sorted(glob.glob(os.path.join(d, ".claude", "skills", "*", "SKILL.md"))):
+                    out.append(("project skill", "", True, p))
+        out += self.plugin_skill_files()
+        return out
+
+    def plugin_skill_files(self) -> list:
+        """Skills of plugins that settings enable and installed_plugins.json knows. Best effort:
+        a plugin enabled only through managed settings or `--plugin-dir` is not seen."""
+        enabled: dict = {}
+        for _, d in self.layers:
+            ep = d.get("enabledPlugins")
+            if isinstance(ep, dict):
+                enabled.update(ep)
+        reg = read_json(os.path.join(claude_dir(), "plugins", "installed_plugins.json"))
+        plugins = reg.get("plugins", {}) if isinstance(reg.get("plugins"), dict) else {}
+        roots = {os.path.realpath(r) for r in (self.project, worktree_root(self.project), repo_root(self.project)) if r}
+        out = []
+        for pid in sorted(k for k, v in enabled.items() if v is True):
+            entries = plugins.get(pid)
+            entries = [entries] if isinstance(entries, dict) else entries if isinstance(entries, list) else []
+            chosen = None
+            for e in entries:
+                if not isinstance(e, dict) or not isinstance(e.get("installPath"), str):
+                    continue
+                pp = e.get("projectPath")
+                if not pp or e.get("scope") in ("user", "managed"):
+                    chosen = chosen or e
+                elif os.path.realpath(pp) in roots:
+                    chosen = e
+            if not chosen:
+                continue
+            base = chosen["installPath"]
+            dirs = [os.path.join(base, "skills")]
+            manifest = read_json(os.path.join(base, ".claude-plugin", "plugin.json"))
+            extra = manifest.get("skills")
+            for x in [extra] if isinstance(extra, str) else extra if isinstance(extra, list) else []:
+                if isinstance(x, str):
+                    dirs.append(os.path.normpath(os.path.join(base, x)))
+            name = pid.split("@", 1)[0]
+            for d in dirs:
+                found = [os.path.join(d, "SKILL.md")] if os.path.isfile(os.path.join(d, "SKILL.md")) else []
+                found += sorted(glob.glob(os.path.join(d, "*", "SKILL.md")))
+                for p in found:
+                    out.append((f"plugin skill ({pid})", name, False, p))
+        return out
+
+    def add_skills(self) -> None:
+        s = self.s
+        for source, plugin, own, path in self.skill_files():
+            real = os.path.realpath(path)
+            if real in self.seen:
+                continue
+            self.seen.add(real)
+            try:
+                text = read_text(path)
+            except OSError:
+                continue
+            fm, body = parse_frontmatter(text)
+            folder = os.path.basename(os.path.dirname(path))
+            name = fm.get("name") if isinstance(fm.get("name"), str) and fm.get("name") else folder
+            shown = f"{plugin}:{name}" if plugin else name
+            desc = fm.get("description") if isinstance(fm.get("description"), str) else ""
+            note = ""
+            if not desc:
+                desc = first_paragraph(body)
+                note = "no description: Claude Code lists the body's first paragraph"
+            wtu = fm.get("when_to_use") if isinstance(fm.get("when_to_use"), str) else ""
+            listed_text = (desc + (" " + wtu if wtu else "")).strip()
+            listed = not truthy(fm.get("disable-model-invocation", ""))
+            ov = _override(path, self.project, s["files"]) or {}
+            budget = ov.get("max_chars", s["description_max_chars"])
+            words = len(body.split())
+            it = self._item(path, "skill", source, "skill listing, every session", False, source == "project skill", None, 0, 0, note)
+            chars = len(listed_text)
+            it.update(
+                name=shown,
+                unit="ch",
+                size=chars if listed else 0,
+                budget=budget if listed else None,
+                listed=listed,
+                listing_chars=(len(shown) + 2 + min(chars, LISTING_ENTRY_MAX)) if listed else 0,
+                body_words=words,
+                body_budget=s["body_max_words"],
+            )
+            if not listed:
+                it["note"] = _join(note, "not in the listing: disable-model-invocation")
+            elif chars > LISTING_ENTRY_MAX:
+                it["note"] = _join(it["note"], f"cut to {LISTING_ENTRY_MAX} characters in the listing")
+            self.items.append(it)
+            if own and fm.get("name") and fm.get("name") != folder:
+                self.finding("skill-name", tilde(path), f"name: {fm.get('name')} but the folder is {folder}")
+            if own and listed and not wtu and not TRIGGER_RE.search(desc):
+                self.finding("no-trigger", tilde(path), f"the description of {shown} never says when to use it")
+            if own and source == "project skill":
+                self._home_paths(tilde(path), list(enumerate(text.split("\n"), 1)))
+
+    # -- lint -------------------------------------------------------------------------------
+
+    def _home_paths(self, display: str, lines: list) -> None:
+        for n, line in lines:
+            for m in HOME_PATH_RE.finditer(line):
+                if m.group(1).lower() not in HOME_PLACEHOLDERS:
+                    self.finding("home-path", f"{display}:{n}", f"absolute home path {m.group(0)}")
+                    break
+
+    def lint(self) -> Scan:
+        s = self.s
+        files = [it for it in self.items if it.get("_lines") is not None]
+        dupes: dict = {}
+        for it in files:
+            if not it["always"]:
+                continue
+            long_lines = [(n, len(line)) for n, line in it["_lines"] if len(line) > s["long_line_chars"]]
+            if long_lines:
+                n, ln = long_lines[0]
+                more = f" ({len(long_lines)} such lines)" if len(long_lines) > 1 else ""
+                self.finding("long-line", f"{it['path']}:{n}", f"line is {ln:,} characters (limit {s['long_line_chars']}){more}")
+            for n, line in it["_lines"]:
+                key = " ".join(re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line).split()).lower()
+                if len(key) >= s["duplicate_min_chars"] and not FENCE_RE.match(line):
+                    dupes.setdefault(key, []).append((it, n, line.strip()))
+        for hits in dupes.values():
+            if len({id(h[0]) for h in hits}) > 1:
+                where = ", ".join(f"{h[0]['path']}:{h[1]}" for h in hits)
+                text = hits[0][2]
+                self.finding("duplicate-line", where, f'"{text[:80]}{"..." if len(text) > 80 else ""}"')
+        for it in files:
+            if it["shared"]:
+                self._home_paths(it["path"], it["_lines"])
+        return self
+
+    # -- totals -----------------------------------------------------------------------------
+
+    def report(self) -> dict:
+        s = self.s
+        for it in self.items:
+            if it["kind"] == "skill":
+                if not it["listed"]:
+                    it["status"] = "info"
+                elif it["size"] > it["budget"]:
+                    it["status"] = "over"
+                elif it["body_words"] > it["body_budget"]:
+                    it["status"] = "warn"
+                    it["note"] = _join(it["note"], f"body is {it['body_words']:,} words (budget {it['body_budget']:,}) when invoked")
+                else:
+                    it["status"] = "ok"
+            elif it["budget"] is None:
+                it["status"] = "info"
+            else:
+                it["status"] = "over" if it["size"] > it["budget"] or it.get("_over_bytes") else "ok"
+            if it["unit"] == "B":
+                it["tokens"] = it["size"] // 4  # a parent's size includes its imports
+        files_bytes = sum(it["bytes"] for it in self.items if it["always"] and it["kind"] != "skill")
+        demand_bytes = sum(it["bytes"] for it in self.items if not it["always"] and it["kind"] != "skill")
+        listing = sum(it["listing_chars"] for it in self.items if it["kind"] == "skill")
+        total = files_bytes + listing
+        totals = {
+            "always_loaded_bytes": files_bytes,
+            "always_loaded_tokens": files_bytes // 4,
+            "on_demand_bytes": demand_bytes,
+            "skill_listing_chars": listing,
+            "skill_listing_budget": s["skill_listing_max_chars"],
+            "skill_listing_status": "over" if listing > s["skill_listing_max_chars"] else "ok",
+            "total": total,
+            "total_tokens": total // 4,
+            "total_budget": s["total_max_bytes"],
+            "total_status": "over" if total > s["total_max_bytes"] else "ok",
+        }
+        over = sum(it["status"] == "over" for it in self.items)
+        over += (totals["skill_listing_status"] == "over") + (totals["total_status"] == "over")
+        warnings = sum(it["status"] == "warn" for it in self.items) + len(self.findings)
+        items = [{k: v for k, v in it.items() if not k.startswith("_") and k != "abs"} for it in self.items]
+        return {
+            "project": tilde(self.project),
+            "claude_dir": tilde(claude_dir()),
+            "token_estimate": "bytes / 4",
+            "items": items,
+            "totals": totals,
+            "findings": self.findings,
+            "over": over,
+            "warnings": warnings,
+        }
+
+
+def _join(a: str, b: str) -> str:
+    return f"{a}; {b}" if a else b
+
+
+def analyse(project: str, settings: dict) -> dict:
+    return Scan(os.path.abspath(project), settings).run().lint().report()
+
+
+# ---------------------------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------------------------
+
+
+def _num(n, unit: str) -> str:
+    return "-" if n is None else f"{n:,} {unit}"
+
+
+def _table(rows: list) -> list:
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]
+    return [("  " + "  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[-1]).rstrip() for r in rows]
+
+
+def render_text(rep: dict) -> str:
+    out = [
+        f"prompt-budget: {rep['project']}",
+        "Sizes in bytes (B), lines or characters (ch). Tokens are bytes / 4, an estimate.",
+    ]
+    groups = [
+        ("Always loaded (every session started here, every turn)", lambda it: it["always"] and it["kind"] != "skill"),
+        ("On demand (when Claude touches a matching file)", lambda it: not it["always"] and it["kind"] != "skill"),
+    ]
+    for title, pick in groups:
+        rows = [it for it in rep["items"] if pick(it)]
+        if not rows:
+            continue
+        table = [("STATUS", "SIZE", "BUDGET", "~TOKENS", "WHAT", "PATH")]
+        for it in rows:
+            path = it["path"] + (f"  ({it['note']})" if it["note"] else "")
+            table.append(
+                (it["status"], _num(it["size"], it["unit"]), _num(it["budget"], it["unit"]), f"{it['tokens']:,}", it["what"], path)
+            )
+        out += ["", title] + _table(table)
+    skills = [it for it in rep["items"] if it["kind"] == "skill"]
+    if skills:
+        table = [("STATUS", "DESCRIPTION", "BUDGET", "BODY WORDS", "SKILL", "PATH")]
+        for it in skills:
+            path = it["path"] + (f"  ({it['note']})" if it["note"] else "")
+            desc = _num(it["size"], "ch") if it["listed"] else "-"
+            body = f"{it['body_words']:,} / {it['body_budget']:,}"
+            table.append((it["status"], desc, _num(it["budget"], "ch"), body, it["name"], path))
+        out += ["", "Skill listing (descriptions every session; a body loads only when invoked)"] + _table(table)
+    t = rep["totals"]
+    out += [
+        "",
+        "Totals",
+        *_table(
+            [
+                ("always-loaded files", f"{t['always_loaded_bytes']:,} B", f"~{t['always_loaded_tokens']:,} tokens", ""),
+                ("skill listing", f"{t['skill_listing_chars']:,} / {t['skill_listing_budget']:,} ch", "", t["skill_listing_status"]),
+                ("everything above", f"{t['total']:,} / {t['total_budget']:,} B", f"~{t['total_tokens']:,} tokens", t["total_status"]),
+            ]
+        ),
+    ]
+    if t["on_demand_bytes"]:
+        out.append(f"  (on-demand files add up to {t['on_demand_bytes']:,} B when they load)")
+    if rep["findings"]:
+        out += ["", "Findings"]
+        for f in rep["findings"]:
+            out += [f"  {f['level']}  {f['rule']}  {f['where']}", f"        {f['message']}", f"        fix: {f['fix']}"]
+    out += ["", _summary(rep)]
+    return "\n".join(out) + "\n"
+
+
+def _summary(rep: dict) -> str:
+    over, warn = rep["over"], rep["warnings"]
+    if not over and not warn:
+        return "Everything is within budget."
+    return f"{over} over budget, {warn} warning{'s' if warn != 1 else ''}."
+
+
+def render_quiet(rep: dict) -> str:
+    out = []
+    for it in rep["items"]:
+        if it["status"] in ("over", "warn"):
+            label = it.get("name") or it["what"]
+            size = f"{it['size']:,} / {it['budget']:,} {it['unit']}" if it["budget"] is not None else ""
+            out.append(f"{it['status']}  {label}  {it['path']}  {size}" + (f"  ({it['note']})" if it["note"] else ""))
+    t = rep["totals"]
+    if t["skill_listing_status"] == "over":
+        out.append(f"over  skill listing  {t['skill_listing_chars']:,} / {t['skill_listing_budget']:,} ch")
+    if t["total_status"] == "over":
+        out.append(f"over  everything always loaded  {t['total']:,} / {t['total_budget']:,} B  (~{t['total_tokens']:,} tokens)")
+    for f in rep["findings"]:
+        out.append(f"{f['level']}  {f['rule']}  {f['where']}: {f['message']} (fix: {f['fix']})")
+    if out:
+        out.append(_summary(rep))
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def main(argv: list | None = None) -> int:
+    ap = argparse.ArgumentParser(
+        prog="prompt-budget", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, usage=argparse.SUPPRESS
+    )
+    ap.add_argument("project", nargs="?", default=".", help="project directory (default: the current directory)")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--json", action="store_true", help="print the full report as JSON")
+    mode.add_argument("--quiet", "-q", action="store_true", help="print only what is over budget or flagged")
+    ap.add_argument("--strict", action="store_true", help="exit 1 on warnings too")
+    ap.add_argument("--skip", default="", metavar="RULE,...", help="lint rules to turn off for this run")
+    args = ap.parse_args(argv)
+    project = os.path.abspath(os.path.expanduser(args.project))
+    if not os.path.isdir(project):
+        rc.die(f"not a directory: {args.project}", 2)
+    try:
+        cfg = rc.load_config()
+    except (rc.TomlError, OSError) as e:
+        rc.die(f"config {tilde(rc.config_path())}: {e}", 2)
+    s, errors = load_settings(cfg)
+    if errors:
+        rc.die(f"config {tilde(rc.config_path())}: {errors[0]}", 2)
+    for r in [x.strip() for x in args.skip.split(",") if x.strip()]:
+        if r not in RULES:
+            rc.die(f"unknown rule {r!r} for --skip (rules: {', '.join(RULES)})", 2)
+        s["rules"][r] = False
+    rep = analyse(project, s)
+    if args.json:
+        sys.stdout.write(json.dumps(rep, indent=2) + "\n")
+    elif args.quiet:
+        sys.stdout.write(render_quiet(rep))
+    else:
+        sys.stdout.write(render_text(rep))
+    if rep["over"] or (args.strict and rep["warnings"]):
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

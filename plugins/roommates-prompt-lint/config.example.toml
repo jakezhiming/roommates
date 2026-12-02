@@ -1,0 +1,32 @@
+# roommates-prompt-lint: budgets for what every Claude Code session loads (prompt-budget).
+# Every key is optional; the values shown are the defaults. Sizes are bytes unless named.
+
+[prompt_lint]
+# user_max_bytes = 10240          # ~/.claude/CLAUDE.md, with what it @imports
+# project_max_bytes = 8192        # each project CLAUDE.md, .claude/CLAUDE.md, CLAUDE.local.md
+# rule_max_bytes = 4096           # each file in ~/.claude/rules/ or .claude/rules/
+# total_max_bytes = 25600         # everything always loaded, skill listing included
+# memory_max_lines = 40           # the project's auto-memory index, MEMORY.md
+# memory_max_bytes = 4096
+# description_max_chars = 450     # one skill's description + when_to_use
+# skill_listing_max_chars = 8000  # all listed skills together (1% of a 200k-token window, at ~4 chars a token)
+# body_max_words = 3000           # a SKILL.md body (loads when invoked; over is a warning)
+# long_line_chars = 400           # long-line rule
+# duplicate_min_chars = 40        # duplicate-line rule ignores shorter lines
+# managed_claude_md = ""          # default: /etc/claude-code/CLAUDE.md, or the macOS path
+
+# Turn a lint rule off (all on by default).
+# [prompt_lint.rules]
+# duplicate-line = true
+# long-line = true
+# home-path = true
+# skill-name = true
+# no-trigger = true
+# broken-import = true
+
+# A different budget for one file or a glob. `~` and absolute paths as written; relative paths
+# are relative to the project. max_bytes for files, max_lines for MEMORY.md, max_chars for a
+# skill's description.
+# [[prompt_lint.files]]
+# path = "~/.claude/CLAUDE.md"
+# max_bytes = 12288
