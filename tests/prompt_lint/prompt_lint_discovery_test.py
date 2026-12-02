@@ -58,6 +58,28 @@ def test_home_dot_claude_is_not_counted_twice(env):
     assert kinds(rep) == [("user", "~/.claude/CLAUDE.md")]
 
 
+def test_project_under_home_counts_the_user_layer_once(env):
+    env.write(env.path(".claude/CLAUDE.md"), "user\n")
+    env.write(env.path(".claude/rules/a.md"), "rule a\n")
+    repo = env.path("code/app")
+    os.makedirs(os.path.join(repo, ".git"))
+    env.write(os.path.join(repo, "CLAUDE.md"), "project\n")
+    for project in (repo, env.path(".claude/plugins/cache/x/y/1.0.0")):  # also from inside ~/.claude
+        os.makedirs(project, exist_ok=True)
+        rep = env.scan(project)
+        got = kinds(rep)
+        assert got.count(("user", "~/.claude/CLAUDE.md")) == 1
+        assert got.count(("user-rule", "~/.claude/rules/a.md")) == 1
+        assert not [k for k, p in got if p.startswith("~/.claude/") and k not in ("user", "user-rule")]
+        want = len("user\n") + len("rule a\n") + (len("project\n") if project == repo else 0)
+        assert rep["totals"]["always_loaded_bytes"] == want
+
+
+def test_the_file_system_root_is_not_walked(env):
+    dirs = env.pb.instruction_dirs(env.path("code/app"))
+    assert "/" not in dirs and dirs[-1] == env.path("code/app") and dirs[0] == "/" + dirs[-1].split("/")[1]
+
+
 def test_managed_policy_file_counts_but_has_no_budget(env):
     env.write(env.managed, "x" * 50_000 + "\n")
     rep = env.scan(env.home)
