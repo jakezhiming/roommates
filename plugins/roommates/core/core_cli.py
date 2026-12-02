@@ -92,7 +92,8 @@ The config file is ~/.config/roommates/config.toml ($ROOMMATES_CONFIG overrides 
   roommates config edit                 open it in $VISUAL or $EDITOR, then validate
 
 `init` stitches every installed plugin's config.example.toml together in a fixed order, under a
-header that explains the kill switches, and writes an empty secrets.env (mode 600) next to it.
+header that explains the kill switches, and writes an empty secrets.env (mode 600) where the
+plugins read it: ~/.config/roommates/secrets.env, or $ROOMMATES_SECRETS.
 
 {EXIT_CODES}""",
     )

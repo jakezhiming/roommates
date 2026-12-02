@@ -30,8 +30,9 @@ HEADER = """\
 # names, or to `all`:
 #     ROOMMATES_DISABLE=heavy-cmd-guard claude
 #
-# Secrets never go here. Database URLs and tokens go in secrets.env next to this file (mode 600),
-# and this file names the variable, e.g. url_env = "APP_DEV_DATABASE_URL".
+# Secrets never go here. Database URLs and tokens go in ~/.config/roommates/secrets.env (or
+# $ROOMMATES_SECRETS), mode 600, and this file names the variable, e.g.
+# url_env = "APP_DEV_DATABASE_URL".
 """
 
 SECRETS_HEADER = """\
@@ -197,15 +198,15 @@ def stitch(plugins: list) -> tuple:
 
 
 def init(plugins: list, path: str, force: bool = False, dry_run: bool = False) -> list:
-    """Write the stitched config (and an empty secrets.env when missing). Returns output lines.
-    Raises FileExistsError without --force."""
+    """Write the stitched config (and an empty secrets.env where the plugins read it, when
+    missing). Returns output lines. Raises FileExistsError without --force."""
     text, notes = stitch(plugins)
     lines = [f"note: {n}" for n in notes]
     exists = os.path.exists(path)
     if exists and not force:
         raise FileExistsError(f"{cp.contract(path)} already exists; `roommates config init --force` replaces it and keeps a backup")
     backup = f"{path}.bak-{time.strftime('%Y%m%d-%H%M%S')}" if exists else None
-    secrets = os.path.join(os.path.dirname(path), "secrets.env")
+    secrets = rc.secrets_path()  # not next to a $ROOMMATES_CONFIG file: nothing reads it there
     if dry_run:
         if backup:
             lines.append(f"would back up {cp.contract(path)} to {cp.contract(backup)}")

@@ -181,7 +181,16 @@ def env(tmp_path, monkeypatch) -> Env:
     e = Env(tmp_path)
     for k, v in e.vars.items():
         monkeypatch.setenv(k, v)
-    for k in ("ROOMMATES_CONFIG", "ROOMMATES_DISABLE", "CLAUDE_CONFIG_DIR", "CLAUDE_PID", "CLAUDE_CODE_SESSION_ID", "VISUAL", "EDITOR"):
+    for k in (
+        "ROOMMATES_CONFIG",
+        "ROOMMATES_SECRETS",
+        "ROOMMATES_DISABLE",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_PID",
+        "CLAUDE_CODE_SESSION_ID",
+        "VISUAL",
+        "EDITOR",
+    ):
         monkeypatch.delenv(k, raising=False)
     rc._config_cache.clear()
     return e
