@@ -244,6 +244,18 @@ export async function freePort() {
   return port;
 }
 
+// Is anything listening on this loopback port? Tries 127.0.0.1 and ::1, since a server bound to
+// `localhost` listens on whichever the machine resolves first.
+export async function portOpen(port) {
+  for (const host of ['127.0.0.1', '::1']) {
+    const ok = await new Promise((r) => {
+      const s = net.connect(port, host, () => { s.end(); r(true); }).on('error', () => r(false));
+    });
+    if (ok) return true;
+  }
+  return false;
+}
+
 // A minimal MCP client for the streamable HTTP transport (JSON or SSE answers).
 export async function mcpClient(url, name) {
   let session = null;
