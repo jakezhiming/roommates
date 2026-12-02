@@ -293,3 +293,15 @@ def test_listeners_finds_own_socket(load_cli, h):
     finally:
         s.close()
     assert ds.listeners(h.free_port()) == []
+
+
+def test_leftovers_in_the_group_are_stopped_when_the_main_process_exits(denv, h):
+    port = h.free_port()
+    py = f'"{sys.executable}"'
+    probe = f"import socket; socket.create_connection(('127.0.0.1', {port}), 0.2)"
+    # Start a server in the background, wait until it listens, then let the main process exit.
+    script = f'{py} -m http.server {port} --bind 127.0.0.1 >/dev/null 2>&1 & until {py} -c "{probe}" 2>/dev/null; do sleep 0.1; done'
+    r = denv.run("dev-server", "run", "web", "--", "/bin/sh", "-c", script, timeout=30)
+    assert r.returncode == 0, r.stderr
+    assert h.wait_for(lambda: not h.port_open(port), 5)
+    assert leases(denv) == []
