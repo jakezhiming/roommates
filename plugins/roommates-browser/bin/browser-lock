@@ -1,0 +1,385 @@
+#!/usr/bin/env python3
+"""browser-lock: give each Claude Code session its own window of the shared browser, under a lease.
+
+  browser-lock lock [--title T] [--take]   open this session's window (or reuse it) and lock it
+  browser-lock unlock                      hand the window to the human; the lease stays yours
+  browser-lock say [TEXT...]               show "Claude: TEXT" in the window's pill; no text clears it
+  browser-lock stop [--keep]               release the lease and close the window (--keep leaves it)
+  browser-lock status [--json]             this session: off | locked | unlocked, and its window
+  browser-lock leases [--json]             every live lease: title, state, step, since
+  browser-lock window                      this session's marker tab and window id
+
+Options for every command:
+  --session ID   act for that Claude Code session (default: $CLAUDE_CODE_SESSION_ID; outside
+                 Claude Code the key is "manual")
+  --dry-run      say what would change, change nothing (lock, unlock, say, stop)
+
+After `lock`, run the MCP's browser_tabs list, then browser_tabs select the tab whose title is the
+marker it prints, before any other browser call. A new MCP connection starts on whatever tab Chrome
+lists first, usually someone else's.
+
+Examples:
+  browser-lock lock
+  browser-lock say "Checking the cart total"
+  browser-lock unlock                 # let the human log in or solve a CAPTCHA
+  browser-lock stop
+  browser-lock stop --session 1f2e3d4c-...   # what the SessionEnd hook runs
+
+Exit codes: 0 ok; 1 failed (Chrome down, CDP error, no window, the human has control);
+2 bad usage.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import glob
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path[:0] = [os.path.join(HERE, "..", "lib"), os.path.join(HERE, "..", "browser")]
+import browserlib as bl  # noqa: E402
+import roommates_common as rc  # noqa: E402
+
+RETITLE_MS = 60000
+SAY_MAX = 80
+TITLE_MAX = 60
+
+
+class CdpDown(Exception):
+    pass
+
+
+class CdpError(Exception):
+    pass
+
+
+def cdp(s: dict, *args: str, timeout: float = 15) -> dict:
+    """Run the CDP helper (browser/cdp.mjs, or $ROOMMATES_BROWSER_CDP_HELPER in tests)."""
+    helper = os.environ.get("ROOMMATES_BROWSER_CDP_HELPER")
+    if helper:
+        cmd = [helper]
+    else:
+        node, _ = bl.find_node(s)
+        if not node:
+            raise CdpError(f"Node {bl.NODE_MIN_MAJOR}+ is needed for browser-lock and none was found")
+        cmd = [node, os.path.join(bl.BROWSER_DIR, "cdp.mjs")]
+    cmd += ["--cdp", bl.cdp_url(s), *args]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        raise CdpError(f"CDP helper timed out after {timeout:.0f} s ({args[0]})") from None
+    except OSError as e:
+        raise CdpError(f"could not run the CDP helper: {e}") from None
+    if p.returncode == 3:
+        raise CdpDown(p.stderr.strip().replace("cdp.mjs: ", "") or "Chrome isn't answering")
+    if p.returncode != 0:
+        raise CdpError(p.stderr.strip().replace("cdp.mjs: ", "") or f"CDP helper exited {p.returncode}")
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        raise CdpError(f"CDP helper printed something that isn't JSON: {p.stdout[:200]!r}") from None
+
+
+# ---------------------------------------------------------------------------------------------
+# Session title and marker
+# ---------------------------------------------------------------------------------------------
+
+
+def transcript_title(sid: str) -> str:
+    """The session's current title: the last `custom-title` entry in its transcript, or ''."""
+    if not sid or not all(c.isalnum() or c in "-_" for c in sid):
+        return ""
+    root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
+    title = ""
+    for path in glob.glob(os.path.join(root, "projects", "*", sid + ".jsonl")):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if '"custom-title"' not in line:
+                        continue
+                    try:
+                        d = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(d, dict) and d.get("customTitle"):
+                        title = str(d["customTitle"])
+        except OSError:
+            continue
+    return title
+
+
+def clean(text: str, limit: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+
+def marker_for(title: str, key: str) -> str:
+    return f"roommates: {key}" if title in ("", key) else f"roommates: {title} [{key}]"
+
+
+# ---------------------------------------------------------------------------------------------
+# Windows
+# ---------------------------------------------------------------------------------------------
+
+
+def window_pages(pages: list, window_id) -> list:
+    return [p for p in pages if window_id is not None and p.get("window") == window_id]
+
+
+def close_lease_window(s: dict, lease: dict, browser_id: str | None = None) -> str:
+    """Close a lease's window if it still belongs to the running Chrome. Returns what happened."""
+    if not lease.get("window_id"):
+        return "no window"
+    try:
+        if browser_id is None:
+            browser_id = cdp(s, "version", timeout=6)["browser"]
+        if lease.get("browser") and lease["browser"] != browser_id:
+            return "window gone (Chrome restarted)"
+        r = cdp(s, "close-window", "--window", str(lease["window_id"]), timeout=8)
+    except CdpDown:
+        return "Chrome not running"
+    if r.get("blanked"):
+        return "blanked the window (it was Chrome's last one, and closing it would quit Chrome)"
+    return f"closed the window ({r.get('closed', 0)} tab(s))" if r.get("closed") else "window already closed"
+
+
+def describe(lease: dict, me: str = "") -> str:
+    since = lease.get("since") or lease.get("created") or 0
+    hhmm = dt.datetime.fromtimestamp(float(since)).strftime("%H:%M") if since else "?"
+    title = lease.get("title") or lease.get("key")
+    state = lease.get("state", "locked")
+    if state == "unlocked":
+        state = "unlocked (human has it)" if lease.get("state_by") == "human" else "unlocked"
+    step = f", step: {lease['say']}" if lease.get("say") else ""
+    mine = " (this session)" if lease.get("key") == me else ""
+    return f"{title} [{lease.get('key')}] {state} since {hhmm}{step}{mine}"
+
+
+# ---------------------------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------------------------
+
+
+def cmd_lock(a, s, leases: rc.Leases, key: str, sid: str) -> int:
+    try:
+        ver = cdp(s, "version", timeout=8)
+    except CdpDown as e:
+        rc.die(f"lock failed: {e}. Start it with browser-up.")
+    browser_id = ver["browser"]
+    with leases.locked():
+        if a.dry_run:
+            for dead in leases.all():
+                if not leases.is_live(dead):
+                    print(f"would sweep: {dead.get('title') or dead['key']} (its session has exited)")
+        else:
+
+            def close_dead(dead: dict) -> None:
+                what = close_lease_window(s, dead, browser_id)
+                print(f"swept: {dead.get('title') or dead['key']} (its session has exited; {what})", file=sys.stderr)
+
+            leases.sweep(close_dead)
+        old = leases.read(key) or {}
+        if old.get("state") == "unlocked" and old.get("state_by") == "human" and not a.take:
+            rc.die(
+                "the human took control of this window with the pill's Take control button. "
+                "Ask them to click Hand back, or run browser-lock lock --take if they asked you to carry on."
+            )
+        pages = cdp(s, "pages", timeout=10)["pages"]
+        alive = old.get("browser") == browser_id and window_pages(pages, old.get("window_id"))
+        title = clean(a.title or transcript_title(sid) or old.get("title") or key, TITLE_MAX)
+        marker = marker_for(title, key)
+        if alive:
+            targets = [p["target"] for p in alive]
+            target = old.get("target") if old.get("target") in targets else targets[0]
+            data = {"target": target, "window_id": old["window_id"], "browser": browser_id, "state": "locked", "state_by": "agent"}
+            data.update({"title": title, "marker": marker})
+            if a.dry_run:
+                print(f"would lock this session's window {old['window_id']} again")
+                return 0
+            leases.write(key, data, pid=rc.session_pid(), session=sid)
+            fresh = False
+        else:
+            if a.dry_run:
+                print(f"would open a new window with a tab titled {marker!r} and lock it")
+                return 0
+            w = cdp(s, "open", "--title", marker, timeout=10)
+            data = {"target": w["target"], "window_id": w["window"], "browser": browser_id, "state": "locked", "state_by": "agent"}
+            data.update({"title": title, "marker": marker, "say": "", "since": time.time()})
+            leases.write(key, data, pid=rc.session_pid(), session=sid)
+            fresh = True
+    if not fresh:
+        # Once navigated, the tab has the page's own title: show the marker again for a minute so
+        # browser_tabs list can find it.
+        try:
+            cdp(s, "retitle", "--target", data["target"], "--title", marker, "--ms", str(RETITLE_MS), timeout=8)
+        except (CdpDown, CdpError):
+            pass
+    print(f"locked: {'opened a new window' if fresh else 'your window'} for {title} [{key}].")
+    print(
+        f"Before any other browser call: browser_tabs list, then browser_tabs select the tab titled {marker!r}"
+        + ("" if fresh else f" (titled that for the next {RETITLE_MS // 1000} s)")
+        + ". Never act after a failed select."
+    )
+    return 0
+
+
+def cmd_unlock(a, s, leases, key, sid) -> int:
+    with leases.locked():
+        lease = leases.read(key)
+        if not lease:
+            rc.die("no window to unlock: run browser-lock lock first")
+        if a.dry_run:
+            print("would hand this session's window to the human")
+            return 0
+        leases.write(key, {"state": "unlocked", "state_by": "agent"})
+    print("unlocked: the human can use the window; the lease stays yours. browser-lock lock takes it back.")
+    return 0
+
+
+def cmd_say(a, s, leases, key, sid) -> int:
+    text = clean(" ".join(a.text), SAY_MAX)
+    with leases.locked():
+        lease = leases.read(key)
+        if not lease:
+            print("not shown: this session has no window yet (browser-lock lock)")
+            return 0
+        if a.dry_run:
+            print(f"would show: {text!r}" if text else "would clear the step")
+            return 0
+        leases.write(key, {"say": text})
+    print("ok" if lease.get("state", "locked") == "locked" else "ok (shown once the window is locked again)")
+    return 0
+
+
+def cmd_stop(a, s, leases, key, sid) -> int:
+    with leases.locked():
+        lease = leases.read(key)
+        if not lease:
+            print("nothing to stop: no lease for this session")
+            return 0
+        if a.dry_run:
+            print("would release the lease" + ("" if a.keep else " and close the window"))
+            return 0
+        what = "kept the window" if a.keep else close_lease_window(s, lease)
+        leases.remove(key)
+    print(f"stopped: released the lease; {what}.")
+    return 0
+
+
+def cmd_status(a, s, leases, key, sid) -> int:
+    lease = leases.read(key)
+    live = lease is not None and rc.Leases.is_live(lease)
+    out = {"key": key, "state": lease.get("state", "locked") if live else "off", "lease": lease if live else None, "window": None}
+    if live:
+        try:
+            ver = cdp(s, "version", timeout=6)
+            pages = cdp(s, "pages", timeout=8)["pages"] if ver["browser"] == lease.get("browser") else []
+            out["window"] = "open" if window_pages(pages, lease.get("window_id")) else "closed"
+        except CdpDown:
+            out["window"] = "chrome down"
+        except CdpError as e:
+            out["window"] = f"unknown ({e})"
+    if a.json:
+        print(json.dumps(out, indent=1, sort_keys=True))
+        return 0
+    if not live:
+        print("off: this session has no window (browser-lock lock)")
+        return 0
+    print(f"{out['state']}: {describe(lease, key)}; window {out['window']}")
+    return 0
+
+
+def cmd_leases(a, s, leases, key, sid) -> int:
+    live = leases.live()
+    if a.json:
+        print(json.dumps(live, indent=1, sort_keys=True))
+        return 0
+    if not live:
+        print("free: no session holds a window")
+    for d in live:
+        print(describe(d, key))
+    return 0
+
+
+def cmd_window(a, s, leases, key, sid) -> int:
+    lease = leases.read(key)
+    if not lease or not rc.Leases.is_live(lease):
+        print("none")
+        return 1
+    print(f"{lease.get('marker', '')} target {lease.get('target')} window {lease.get('window_id')}")
+    return 0
+
+
+def cmd_pill_state(a, s, leases, key, sid) -> int:
+    """Internal: the pill's buttons (via the MCP's init page) set the state as the human."""
+    if a.state not in ("locked", "unlocked"):
+        rc.die("pill-state needs locked or unlocked", 2)
+    with leases.locked():
+        if not leases.read(a.key):
+            return 1
+        leases.write(a.key, {"state": a.state, "state_by": "human"})
+    rc.log("browser", f"{a.key}: {a.state} by the human (pill)")
+    return 0
+
+
+def main(argv: list | None = None) -> int:
+    p = argparse.ArgumentParser(prog="browser-lock", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--session", default=None, help="Claude Code session id (default: $CLAUDE_CODE_SESSION_ID)")
+    p.add_argument("--dry-run", action="store_true")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    lk = sub.add_parser("lock", help="open or reuse this session's window and lock it")
+    lk.add_argument("--title", default="", help="title shown in the pill (default: the session's title)")
+    lk.add_argument("--take", action="store_true", help="lock even though the human took control with the pill")
+    sub.add_parser("unlock", help="hand the window to the human, keep the lease")
+    sy = sub.add_parser("say", help="narrate the current step in the pill")
+    sy.add_argument("text", nargs="*")
+    st = sub.add_parser("stop", help="release the lease and close the window")
+    st.add_argument("--keep", action="store_true", help="leave the window open")
+    for name in ("status", "leases"):
+        sp = sub.add_parser(name, help="this session's state" if name == "status" else "every live lease")
+        sp.add_argument("--json", action="store_true")
+    sub.add_parser("window", help="this session's marker tab and window id")
+    ps = sub.add_parser("pill-state")  # internal: called by the init page for the pill's buttons
+    ps.add_argument("key")
+    ps.add_argument("state")
+    # Accept --session/--dry-run after the subcommand too.
+    for sp in sub.choices.values():
+        sp.add_argument("--session", default=argparse.SUPPRESS)
+        sp.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    a = p.parse_args(argv)
+    if not a.cmd:
+        p.print_help()
+        return 2
+    try:
+        s = bl.settings()
+    except (bl.ConfigError, rc.TomlError) as e:
+        rc.die(f"config: {e}")
+    sid = a.session if a.session is not None else rc.session_id()
+    key = rc.session_key(sid)
+    leases = rc.Leases("browser")
+    fn = {
+        "lock": cmd_lock,
+        "unlock": cmd_unlock,
+        "say": cmd_say,
+        "stop": cmd_stop,
+        "status": cmd_status,
+        "leases": cmd_leases,
+        "window": cmd_window,
+        "pill-state": cmd_pill_state,
+    }[a.cmd]
+    try:
+        return fn(a, s, leases, key, sid)
+    except CdpDown as e:
+        rc.die(f"{a.cmd} failed: {e}. Start Chrome with browser-up.")
+    except CdpError as e:
+        rc.die(f"{a.cmd} failed: {e}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
