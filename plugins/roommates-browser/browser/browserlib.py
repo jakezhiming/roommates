@@ -100,8 +100,10 @@ def cdp_url(s: dict) -> str:
 
 def http_json(url: str, timeout: float = 2.0) -> dict | None:
     """GET a JSON document, or None if nothing answers."""
+    # Never through a proxy: the CDP port is local, and macOS and $HTTP_PROXY settings would apply.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as r:  # noqa: S310 - localhost only
+        with opener.open(url, timeout=timeout) as r:
             d = json.loads(r.read().decode("utf-8") or "null")
             return d if isinstance(d, dict) else None
     except (OSError, ValueError, urllib.error.URLError):
