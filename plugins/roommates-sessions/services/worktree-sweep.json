@@ -1,0 +1,8 @@
+{
+  "name": "roommates-worktree-sweep",
+  "description": "Remove git worktrees agent sessions left behind once they are clean, pushed, unused and quiet",
+  "command": ["worktree-sweep"],
+  "kind": "timer",
+  "interval_seconds": 1800,
+  "platforms": ["linux", "wsl", "macos"]
+}
