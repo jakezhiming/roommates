@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Stop idle Claude Code sessions to give their memory back. The chats stay resumable.
+
+  stop-idle-sessions --dry-run            list what would be stopped, and why the rest are kept
+  stop-idle-sessions                      stop sessions idle longer than [memory] idle_minutes (60)
+  stop-idle-sessions --idle 90            a different threshold, in minutes
+  stop-idle-sessions --idle 10 --pressure-gb 4
+                                          low-memory mode: only while RAM + swap headroom is under
+                                          4 GB, longest idle first, until what they free would
+                                          lift it back (mem-watch runs this)
+
+A session is stopped (SIGTERM to its Claude Code process) only when all of these hold:
+  - its entry in ~/.claude/sessions/<pid>.json matches the live process (pid reuse guard)
+  - its status is "idle", and has been for longer than the threshold
+  - its transcript hasn't been written for that long either
+  - no Bash tool shell runs under it (a foreground command, a background task, a monitor)
+  - it isn't the session running this command
+Scheduled wake-ups that live only inside a session (a /loop, a cron the session holds) are
+invisible from outside: an idle session waiting on one gets stopped too.
+
+Exit codes: 0 done (whether or not anything was stopped), 2 bad arguments.
+Log: ~/.cache/roommates/stop-idle-sessions.log
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(_HERE, "..", "lib"))
+sys.path.insert(0, os.path.join(_HERE, "..", "mem"))
+import memcore  # noqa: E402
+import roommates_common as rc  # noqa: E402
+
+
+def main(argv: list | None = None, world: memcore.World | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="stop-idle-sessions", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument(
+        "--idle", type=float, metavar="MIN", help="idle minutes before a session is stopped (default: [memory] idle_minutes, 60)"
+    )
+    ap.add_argument("--pressure-gb", type=float, metavar="N", help="act only while RAM + swap headroom is under N GB")
+    ap.add_argument("--dry-run", action="store_true", help="list what would be stopped; stop nothing")
+    args = ap.parse_args(argv)
+    if world is None:
+        try:
+            cfg = rc.load_config()
+        except rc.TomlError as e:
+            rc.die(f"bad config {rc.config_path()}: {e}")
+        world = memcore.World(cfg)
+    idle = args.idle if args.idle is not None else memcore.num(world.cfg, "memory.idle_minutes", 60)
+    if idle <= 0 or (args.pressure_gb is not None and args.pressure_gb <= 0):
+        rc.die("--idle and --pressure-gb must be positive", 2)
+    lines, _ = memcore.stop_idle(world, idle, args.pressure_gb, args.dry_run)
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

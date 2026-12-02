@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Watch memory and act before the machine runs out. One check per run; a timer runs it every
+minute (see services/mem-watch.json).
+
+  mem-watch                 one check
+  mem-watch --dry-run       one check that only prints what it would do (no signals, no
+                            notifications, no state written)
+  mem-watch --status        headroom, thresholds, memory by process family, biggest agent jobs
+  mem-watch --test-notify   send a test notification and print the method used
+
+Each check, with thresholds from [memory] in the config ("auto" scales them to total RAM):
+  - headroom (RAM available + free swap) under warn_gb, or RAM available under twice kill_gb:
+    a notification naming the biggest users, at most every notify_every_minutes (10)
+  - headroom under reap_gb: stop idle Claude Code sessions, longest idle first, until what they
+    free would lift headroom back over reap_gb (stop-idle-sessions --pressure-gb)
+  - RAM available under kill_gb, whatever swap is left: SIGTERM the biggest agent-started job
+    (a Bash tool shell and its descendants in the same Unix session), SIGKILL if the same job is
+    still there at the next check. Never a server started with setsid, an MCP server, tmux, or a
+    Claude Code process.
+  - any kernel or earlyoom OOM kill logged since the last check (Linux, journalctl or dmesg when
+    readable): a notification naming it
+
+The kill looks at RAM alone because swap headroom hides the danger: a machine can have
+gigabytes of swap free and still freeze once RAM itself is gone.
+
+Exit codes: 0 done, 1 --test-notify found no way to notify, 2 bad arguments.
+Log: ~/.cache/roommates/mem-watch.log (only checks under warn_gb, or with an action).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+
+_HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(_HERE, "..", "lib"))
+sys.path.insert(0, os.path.join(_HERE, "..", "mem"))
+import memcore  # noqa: E402
+import roommates_common as rc  # noqa: E402
+
+GB = rc.GB
+OOM_KERNEL = re.compile(r"Out of memory: Killed process|oom-kill:|Memory cgroup out of memory")
+OOM_EARLYOOM = re.compile(r"sending SIG\w+ to process")  # not earlyoom's start-up banner
+
+
+class Watch(memcore.World):
+    """mem-watch's view of the machine: the shared one plus state and the kernel log."""
+
+    def state_path(self) -> str:
+        return os.path.join(rc.state_dir("memory"), "mem-watch.json")
+
+    def load_state(self) -> dict:
+        try:
+            with open(self.state_path(), encoding="utf-8") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_state(self, state: dict) -> None:
+        rc.atomic_write(self.state_path(), json.dumps(state))
+
+    def oom_events(self, since: float) -> list:
+        return oom_events(since, self.now())
+
+
+def _run(cmd: list) -> str:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def oom_events(since: float, now: float, run=_run) -> list:
+    """OOM kills logged after `since` (epoch seconds), best effort: journalctl when present,
+    else dmesg if this user may read it. macOS: none."""
+    if not sys.platform.startswith("linux"):
+        return []
+    if shutil.which("journalctl"):
+        out = []
+        base = ["journalctl", "--since", f"@{int(since)}", "-o", "cat", "--no-pager", "-q"]
+        out += [ln.strip() for ln in run([*base, "-k"]).splitlines() if OOM_KERNEL.search(ln)]
+        out += [ln.strip() for ln in run([*base, "-u", "earlyoom"]).splitlines() if OOM_EARLYOOM.search(ln)]
+        return out
+    try:
+        with open("/proc/uptime", encoding="utf-8") as fh:
+            boot = now - float(fh.read().split()[0])
+    except (OSError, ValueError):
+        return []
+    out = []
+    for ln in run(["dmesg"]).splitlines():
+        m = re.match(r"\[\s*(\d+\.\d+)\]\s*(.*)", ln)
+        if m and boot + float(m.group(1)) > since and OOM_KERNEL.search(m.group(2)):
+            out.append(m.group(2).strip())
+    return out
+
+
+def _protected_pids(world: memcore.World, procs: dict) -> set:
+    """Processes that are never signalled: this command's own ancestors and every registered
+    Claude Code session process."""
+    protect = set(memcore.ancestors(world.pid, procs))
+    protect |= memcore.live_session_pids(procs, world.registry())
+    return protect
+
+
+def kill_candidates(world: memcore.World, procs: dict, min_gb: float) -> list:
+    protect = _protected_pids(world, procs)
+    return [j for j in memcore.agent_jobs(procs, exclude=protect) if j["rss"] >= min_gb * GB]
+
+
+def check(world: Watch, dry_run: bool = False) -> list:
+    """One check. Returns the lines it printed/logged."""
+    cfg = world.cfg
+    now = world.now()
+    state = world.load_state()
+    mem = world.memory()
+    t = memcore.thresholds(cfg, mem["total"])
+    ram = mem["available"] / GB
+    head = memcore.headroom_gb(mem)
+    status = f"RAM available {ram:.1f} GB, headroom {head:.1f} GB (with free swap)"
+    lines: list = []
+    notes: list = []  # (title, body) to send
+    procs = None
+
+    events = world.oom_events(float(state.get("last_check", now - 60)))
+    lines += [f"OOM kill since last check: {ev}" for ev in events]
+    if events:
+        notes.append(("Memory: a process was OOM-killed", f"{len(events)} kill(s), latest: {events[-1][:160]}. Now {status}."))
+
+    # kill: RAM alone
+    if ram < t["kill_gb"]:
+        procs = world.procs()
+        jobs = kill_candidates(world, procs, memcore.num(cfg, "memory.kill_min_job_gb", 1.0))
+        if jobs:
+            job = jobs[0]
+            termed = state.get("termed") or {}
+            again = termed.get("root") == job["root"] and str(termed.get("start")) == str(job["start"])
+            sig = signal.SIGKILL if again else signal.SIGTERM
+            size = f"{rc.gb(job['rss'])}, {len(job['pids'])} processes"
+            what = f"{sig.name} agent job {job['root']} ({size}) in {job['cwd']}: {job['label'][:100]}"
+            lines.append(("would send " if dry_run else "") + what)
+            if not dry_run:
+                for pid in reversed(job["pids"]):  # children first, so the shell sees them exit
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
+                        world.kill(pid, sig)
+                state["termed"] = {"root": job["root"], "start": job["start"]}
+                notes.append(("Memory critical: stopped an agent job", f"RAM available {ram:.1f} GB < {t['kill_gb']:.1f} GB. {what[:220]}"))
+        else:
+            lines.append(f"RAM available {ram:.1f} GB < {t['kill_gb']:.1f} GB, but no agent job is big enough to stop")
+    else:
+        state.pop("termed", None)
+
+    # reap: idle sessions
+    if head < t["reap_gb"]:
+        idle = memcore.num(cfg, "memory.pressure_idle_minutes", 10)
+        out, stopped = memcore.stop_idle(world, idle, t["reap_gb"], dry_run)
+        lines += [ln for ln in out if not ln.startswith("keep ")]
+        if stopped and not dry_run:
+            names = "; ".join(label for _, label, _ in stopped)
+            notes.append((f"Memory low: stopped {len(stopped)} idle session(s)", f"{status}. Stopped: {names[:150]}"))
+
+    # warn
+    if head < t["warn_gb"] or ram < 2 * t["kill_gb"]:
+        procs = procs or world.procs()
+        top = memcore.top_line(procs, memcore.live_session_pids(procs, world.registry()))
+        lines.append(f"{status}; biggest: {top}")
+        quiet = memcore.num(cfg, "memory.notify_every_minutes", 10) * 60
+        if not notes and now - float(state.get("last_notify", 0)) >= quiet:
+            notes.append(("Memory low", f"{status}. Biggest: {top}. Stop a dev server or close sessions you don't need."))
+
+    if dry_run:
+        lines += [f"would notify: {title}: {body}" for title, body in notes]
+        return lines
+    for title, body in notes:
+        world.notify(title, body)
+        state["last_notify"] = now
+    for ln in lines:
+        world.log("mem-watch", ln)
+    state["last_check"] = now
+    world.save_state(state)
+    return lines
+
+
+def status(world: Watch) -> list:
+    mem = world.memory()
+    t = memcore.thresholds(world.cfg, mem["total"])
+    procs = world.procs()
+    sessions = memcore.live_session_pids(procs, world.registry())
+    out = [
+        f"RAM available {rc.gb(mem['available'])} of {rc.gb(mem['total'])}; swap free {rc.gb(mem.get('swap_free', 0))}; "
+        f"headroom {memcore.headroom_gb(mem):.1f} GB",
+        f"thresholds: warn < {t['warn_gb']:.1f} GB headroom, stop idle sessions < {t['reap_gb']:.1f} GB headroom, "
+        f"stop the biggest agent job < {t['kill_gb']:.1f} GB RAM; heavy commands must leave {t['floor_gb']:.1f} GB RAM",
+        "",
+        "memory by process family (RSS + swap):",
+    ]
+    for b, fam, n in memcore.families(procs, sessions)[:12]:
+        out.append(f"{b / GB:7.1f} GB {n:4d}  {fam}")
+    jobs = memcore.agent_jobs(procs, exclude=set(memcore.ancestors(world.pid, procs)))[:5]
+    out += ["", "biggest agent jobs (Bash tool shells and what they started):"]
+    if not jobs:
+        out.append("   none")
+    for j in jobs:
+        out.append(f"{j['rss'] / GB:7.1f} GB {len(j['pids']):4d}  pid {j['root']}  {j['cwd']}  {j['label'][:70]}")
+    return out
+
+
+def main(argv: list | None = None, world: Watch | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="mem-watch", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--status", action="store_true", help="print headroom, thresholds and the biggest users")
+    g.add_argument("--test-notify", action="store_true", help="send a test notification")
+    g.add_argument("--dry-run", action="store_true", help="one check that only prints what it would do")
+    args = ap.parse_args(argv)
+    if world is None:
+        try:
+            cfg = rc.load_config()
+        except rc.TomlError as e:
+            rc.die(f"bad config {rc.config_path()}: {e}")
+        world = Watch(cfg)
+    if args.test_notify:
+        method = world.notify("roommates mem-watch test", f"Headroom {memcore.headroom_gb(world.memory()):.1f} GB.")
+        print(f"notification method: {method}")
+        if method == "none":
+            print("no notification method found (set [general] notify, or install notify-send)", file=sys.stderr)
+            return 1
+        return 0
+    if args.status:
+        print("\n".join(status(world)))
+        return 0
+    for line in check(world, args.dry_run):
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
