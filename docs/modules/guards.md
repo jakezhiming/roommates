@@ -10,8 +10,8 @@ Four hooks that catch mistakes I kept seeing once several Claude Code sessions r
 | `context-nudge` | every prompt you send | past a context size, reminds the agent to offer a handoff | on |
 
 Three of them fail open: if one crashes or the config file is broken, it prints nothing and the
-session carries on as if it weren't installed. The write guard is the exception: it fails closed
-(see below).
+session carries on as if it weren't installed. The write guard is the exception: once you turn
+it on, it fails closed (see below).
 
 ## Install and configure
 
@@ -52,19 +52,20 @@ fail write rules: rule 2: bad `match` regex '(oops': missing ), unterminated sub
 
 What each hook costs per call, measured with
 [`bench/guards/hook_latency.py`](../../bench/guards/hook_latency.py) (each hook run as Claude Code
-runs it: a fresh `python3` with the event on stdin; median of 20 runs; Linux x86_64 under WSL2,
-Python 3.12):
+runs it: a fresh `python3`, or `sh` for the write guard's entry script, with the event on stdin;
+median of 20 runs; Linux x86_64 under WSL2, Python 3.12):
 
 | Case | Median |
 |---|---|
-| self-match-guard, `ls -la` | 32.5 ms |
-| self-match-guard, `pgrep -f` wait loop (denied) | 30.1 ms |
-| write-guard, off (the default) | 15.2 ms |
-| write-guard, on with 10 rules | 45.9 ms |
-| agent-model-nudge, a writing helper | 31.9 ms |
-| context-nudge, 2000-record transcript | 26.6 ms |
+| self-match-guard, `ls -la` | 29.7 ms |
+| self-match-guard, `pgrep -f` wait loop (denied) | 30.5 ms |
+| write-guard, off (the default) | 2.3 ms |
+| write-guard, on with 10 rules | 57.5 ms |
+| agent-model-nudge, a writing helper | 30.2 ms |
+| context-nudge, 2000-record transcript | 26.0 ms |
 
-Almost all of that is Python starting up. Run the script on your own machine for your numbers.
+Almost all of that is Python starting up; with the write guard off, Python never starts. Run the
+script on your own machine for your numbers.
 
 ## self-match-guard
 
@@ -214,15 +215,19 @@ echo '{"tool_name": "Bash", "tool_input": {"command": "git push origin main"}}' 
 because you stop watching. Claude Code treats a hook that crashes or times out as a
 non-blocking error and runs the command anyway. So:
 
-1. `hooks/write_guard.py` is a small stdlib-only wrapper. It runs the rules engine
+1. `hooks.json` runs `sh .../write_guard.sh || exit 2`. That POSIX sh script decides "is the
+   guard on?" before any Python runs: it exits 0 when `ROOMMATES_DISABLE` lists `write-guard` or
+   `all`, or when the config file has no `write-guard = true` line (the default). Only when the
+   guard is on does it start Python.
+2. `hooks/write_guard.py` is a small stdlib-only wrapper. It runs the rules engine
    (`hooks/write_rules.py`) in a child process with an 8-second budget, under the 10-second hook
    timeout. A crash, a syntax error, a bad rule, a broken config file that turns the guard on,
    or a run past the budget answers `ask`, with the error in the reason.
-2. `hooks.json` runs the wrapper as `python3 .../write_guard.py || { echo ... >&2; exit 2; }`.
-   If even the wrapper can't run, exit code 2 blocks the command and tells the agent why.
+3. If the wrapper itself can't run (no `python3`, a `python3` stub that fails, a broken file),
+   the sh script prints why and exits 2, which blocks the command and tells the agent why.
 
-When the guard is off (the default), the wrapper only reads the config file's text and exits;
-it never starts the rules engine.
+So failing closed only applies once you've turned the guard on. With it off, nothing here ever
+needs Python, and a machine without a working `python3` runs commands as usual.
 
 **What it can't see.** It's a seatbelt, not a sandbox:
 
@@ -234,11 +239,11 @@ it never starts the rules engine.
   that a later command picks up);
 - anything your regexes don't describe.
 
-**The cost of failing closed.** Every guard hook needs `python3` on PATH. Without it the write
-guard's `|| exit 2` blocks every Bash command, even while the guard is off, because the shell
-can't tell "python3 is missing" from "the guard broke". `doctor.py` flags a missing `python3`.
-On a Mac without the command line tools installed, `python3` is a stub that fails, so install
-them first (or don't install this plugin).
+**The cost of failing closed.** With the guard on, every Bash command needs a working `python3`:
+without one, the guard can't check anything, so it blocks. On a Mac without the command line
+tools installed, `python3` is a stub that fails, so install them before turning the guard on.
+`doctor.py` reports a missing `python3` as a failure when the guard is on and a warning when
+it's off (the other three hooks fail open and are simply skipped).
 
 **Turn off:** `[hooks] write-guard = false` (the default) or `ROOMMATES_DISABLE=write-guard`.
 The kill switch is clean: exit 0, no output, no prompt.

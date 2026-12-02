@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Wall time each roommates-guards hook adds to one tool call.
 
-Runs every hook as Claude Code does (a fresh `python3` process, the event JSON on stdin) N times
+Runs every hook as hooks.json does (a fresh `python3` process, or `sh` for the write guard's
+entry script; the event JSON on stdin) N times
 with a throwaway HOME and config, and prints the median per hook. Nothing outside a temp
 directory is read or written.
 
@@ -50,8 +51,8 @@ def main() -> int:
         cases = [
             ("self-match-guard, ls", "self_match_guard.py", LS, ""),
             ("self-match-guard, pgrep -f (deny)", "self_match_guard.py", BASH, ""),
-            ("write-guard, off (default)", "write_guard.py", LS, ""),
-            ("write-guard, on with 10 rules", "write_guard.py", LS, rules),
+            ("write-guard, off (default)", "write_guard.sh", LS, ""),
+            ("write-guard, on with 10 rules", "write_guard.sh", LS, rules),
             ("agent-model-nudge, writing helper", "agent_model_nudge.py", AGENT, ""),
             ("context-nudge, 2000-record transcript", "context_nudge.py", {"session_id": "b", "transcript_path": transcript}, ""),
         ]
@@ -63,7 +64,7 @@ def main() -> int:
             times = []
             for _ in range(args.n):
                 t = time.perf_counter()
-                cmd = [sys.executable, os.path.join(HOOKS, script)]
+                cmd = ["sh" if script.endswith(".sh") else sys.executable, os.path.join(HOOKS, script)]
                 subprocess.run(cmd, input=data, capture_output=True, text=True, env=env, check=False)
                 times.append((time.perf_counter() - t) * 1000)
             print(f"  {name:40s} {statistics.median(times):6.1f} ms")
