@@ -49,7 +49,7 @@ For a project directory (default: the current one), in the order Claude Code loa
 | Managed policy CLAUDE.md | `/etc/claude-code/CLAUDE.md`, or `/Library/Application Support/ClaudeCode/CLAUDE.md` on macOS | every session |
 | User CLAUDE.md | `~/.claude/CLAUDE.md` (`$CLAUDE_CONFIG_DIR` moves `~/.claude`) | every session |
 | User rules | `~/.claude/rules/**/*.md` | every session |
-| Project files | `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md` in the project directory and every directory above it, outermost first | every session in this project |
+| Project files | `CLAUDE.md`, `.claude/CLAUDE.md`, `CLAUDE.local.md` in the project directory and every directory above it up to, not including, `/`, outermost first; a project under `$HOME` meets `~/.claude` on the way up, and that is the user layer above, counted once | every session in this project |
 | Project rules | `.claude/rules/**/*.md` next to those files | every session; a rule with `paths:` only when Claude touches a matching file |
 | AGENTS.md | `AGENTS.md`, `.claude/AGENTS.md` up the tree, only when none of the project files above exist | every session in this project |
 | Imports | `@path` in any of the CLAUDE.md or AGENTS.md files, up to 4 hops, relative to the importing file; not inside code spans or fenced code | with the file that imports them |
@@ -246,7 +246,8 @@ exist. `@types/node` and `@someone` in prose are left alone.
   that reads AGENTS.md alongside CLAUDE.md, `skillOverrides`, slash commands in
   `.claude/commands/`, plugins enabled only through managed settings or `--plugin-dir`, and the
   shortened folder name Claude Code may use for very long project paths. Whether `.claude/rules/`
-  in a parent directory loads at start isn't spelled out in the docs; prompt-budget counts it.
+  in a parent directory loads at start isn't spelled out in the docs; Claude Code's own walk
+  includes it, and so does prompt-budget.
 - **The skill listing total counts only what it can see.** Built-in and bundled skills share the
   same budget, so the real listing is bigger.
 - Subdirectory CLAUDE.md files load when Claude works in that subdirectory; they aren't counted.

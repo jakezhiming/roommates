@@ -8,7 +8,8 @@ A session started in PROJECT_DIR (default: the current directory) reads all of t
 type anything, and sends it again on every turn:
 
   - the managed policy CLAUDE.md, your user CLAUDE.md and your user rules (~/.claude/rules/)
-  - CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md in PROJECT_DIR and every directory above it,
+  - CLAUDE.md, .claude/CLAUDE.md and CLAUDE.local.md in PROJECT_DIR and every directory above it
+    (not / itself; ~/.claude met on the way up is the user layer, counted once),
     their .claude/rules/ (rules with a `paths:` field load later, on demand), and every file they
     pull in with `@path` (up to 4 hops); AGENTS.md instead when there is no CLAUDE.md at all
   - the project's auto-memory index, MEMORY.md
@@ -192,6 +193,13 @@ def ancestors(path: str) -> list:
         if parent == d:
             return out[::-1]
         d = parent
+
+
+def instruction_dirs(project: str) -> list:
+    """The directories whose CLAUDE.md files and rules load at start: `project` and every
+    directory above it, outermost first, but not the file system root (Claude Code's own walk
+    stops below it)."""
+    return [d for d in ancestors(project) if os.path.dirname(d) != d]
 
 
 worktree_root = rc.git_root  # the checkout that contains `start` (a linked worktree's own root)
@@ -507,20 +515,27 @@ class Scan:
         for p in _md_files(os.path.join(cdir, "rules")):
             self.add_file(p, "user-rule", "user rule", "every session", True, False, s["rule_max_bytes"])
         here = "every session in this project"
-        chain = ancestors(self.project)
+        chain = instruction_dirs(self.project)
+        user_layer = os.path.realpath(cdir)
         found_claude = False
         for d in chain:
+            # A project under $HOME walks up to ~/.claude, which is the user layer above, not a
+            # project .claude folder: its CLAUDE.md and rules load once, as the user's.
+            is_user = os.path.realpath(os.path.join(d, ".claude")) == user_layer
             for name, kind, what in (
                 ("CLAUDE.md", "project", "project CLAUDE.md"),
                 (os.path.join(".claude", "CLAUDE.md"), "project", "project .claude/CLAUDE.md"),
                 ("CLAUDE.local.md", "local", "CLAUDE.local.md"),
             ):
                 p = os.path.join(d, name)
+                if is_user and name.startswith(".claude"):
+                    continue
                 if os.path.isfile(p):
                     found_claude = found_claude or os.path.realpath(p) != os.path.realpath(os.path.join(cdir, "CLAUDE.md"))
                     self.add_with_imports(p, kind, what, here, True, kind == "project", s["project_max_bytes"])
-            for p in _md_files(os.path.join(d, ".claude", "rules")):
-                self.add_file(p, "project-rule", "project rule", here, True, True, s["rule_max_bytes"])
+            if not is_user:
+                for p in _md_files(os.path.join(d, ".claude", "rules")):
+                    self.add_file(p, "project-rule", "project rule", here, True, True, s["rule_max_bytes"])
         if not found_claude:
             for d in chain:
                 for name in ("AGENTS.md", os.path.join(".claude", "AGENTS.md")):
