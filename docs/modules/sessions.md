@@ -217,7 +217,8 @@ changes are still in it at that point, already copied and backed up; `--keep-wor
 
 - Linux (WSL2) is where I ran everything. macOS isn't tested: the sweep's process check there
   uses `ps` and `lsof` and keeps every worktree if those fail; `pbcopy` is untested; the timer's
-  launchd label is assumed to be `roommates-worktree-sweep`.
+  launchd label (`dev.roommates.worktree-sweep`, which `doctor` looks for) has never been loaded
+  on a real Mac.
 - `clip.exe` is given UTF-16 with a byte order mark so non-ASCII text survives; the tests check
   what is sent to a fake `clip.exe`, not what lands on a real Windows clipboard.
 - The transcript format is Claude Code's internal format, not a documented API. The digest

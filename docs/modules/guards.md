@@ -301,5 +301,6 @@ one test runs the real `pgrep` on the machine it's on and checks that the guard'
 agrees: on Linux the plain pattern finds its own shell, on macOS only `-a` does. CI runs that on
 a macOS runner.
 
-Not tested: a live Claude Code session driving the hooks end to end beyond my own use. The
-`Task` tool name is matched for older Claude Code releases but I haven't run one.
+Not tested: a live Claude Code session driving these hooks as an installed plugin; they were
+fed events on stdin, by the tests and by hand. The `Task` tool name is matched for older Claude
+Code releases but I haven't run one.
