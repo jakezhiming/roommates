@@ -24,6 +24,7 @@ import json
 import multiprocessing as mp
 import os
 import platform
+import shutil
 import statistics
 import subprocess
 import sys
@@ -137,14 +138,14 @@ def _contender(args: tuple) -> str:
     return "held" if out and out["hookSpecificOutput"].get("permissionDecision") == "deny" else "ran"
 
 
-def bench_double_spend(trials: int, sessions: int) -> dict:
+def bench_double_spend(trials: int, sessions: int, root: str) -> dict:
     res = {}
     ctx = mp.get_context("spawn")
     with ctx.Pool(sessions) as pool:
         for use in (True, False):
             counts = []
             for _ in range(trials):
-                tmp = tempfile.mkdtemp(prefix="rm-bench-")
+                tmp = tempfile.mkdtemp(prefix="trial-", dir=root)
                 start_at = time.time() + 0.3
                 outcome = pool.map(_contender, [(tmp, start_at, use)] * sessions)
                 counts.append(outcome.count("ran"))
@@ -160,12 +161,19 @@ def main() -> int:
     ap.add_argument("--write", action="store_true", help="write bench/memory/results.md")
     args = ap.parse_args()
     tmp = tempfile.mkdtemp(prefix="rm-bench-")
+    try:
+        return run(args, tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run(args: argparse.Namespace, tmp: str) -> int:
     isolate(tmp)
     import roommates_common as rc
 
     common, heavy, nprocs = bench_in_process(args.runs, tmp)
     proc = bench_process(args.runs)
-    ds = bench_double_spend(args.trials, args.sessions)
+    ds = bench_double_spend(args.trials, args.sessions, tmp)
     mem = rc.memory()
     lines = [
         "# heavy-cmd-guard benchmark",

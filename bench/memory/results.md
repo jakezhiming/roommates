@@ -1,20 +1,20 @@
 # heavy-cmd-guard benchmark
 
 Produced by `python3 bench/memory/bench_hook.py --write` on 2026-12-02.
-Machine: wsl, 24 CPUs, 19.5 GB RAM, Python 3.12.3, 144 processes running.
+Machine: wsl, 24 CPUs, 19.5 GB RAM, Python 3.12.3, 127 processes running.
 
 ## Latency
 
 In-process, timed with `time.perf_counter()`:
 
 - common path, the entry point's check (a command that can't be heavy, e.g. `git status`): median 1 µs, p95 1 µs (n=300)
-- heavy path, memory plentiful (`npx tsc --noEmit` through `decide()`: real process table read, lock, booking written): median 2.5 ms, p95 3.6 ms (n=300)
+- heavy path, memory plentiful (`npx tsc --noEmit` through `decide()`: real process table read, lock, booking written): median 1.8 ms, p95 2.2 ms (n=300)
 
 As processes, the way Claude Code runs the hook (event on stdin):
 
-- the hook, common path: median 26.2 ms, p95 33.5 ms (n=300)
-- `python3 -c pass` (interpreter start): median 6.2 ms, p95 7.4 ms (n=300)
-- `python3 -c 'import roommates_common'` (the shared library): median 24.2 ms, p95 27.9 ms (n=300)
+- the hook, common path: median 25.3 ms, p95 28.3 ms (n=300)
+- `python3 -c pass` (interpreter start): median 6.1 ms, p95 9.4 ms (n=300)
+- `python3 -c 'import roommates_common'` (the shared library): median 24.3 ms, p95 27.5 ms (n=300)
 
 The guard's own work on the common path is one regex. What a Bash call pays is almost all
 Python starting and importing the shared library. The heavy path's cost is mostly reading
