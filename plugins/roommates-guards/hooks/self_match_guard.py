@@ -8,6 +8,9 @@ contains the pattern. `pgrep -f job.py` then always finds a process (the shell i
 regex, match the command's own text? A bracketed pattern (`'[j]ob.py'`) passes unless the bare
 name appears elsewhere in the command. Patterns built from `$var` or `$(...)` are skipped.
 
+This is a procps problem (Linux, WSL). BSD pgrep/pkill (macOS) leave out their own ancestors,
+the calling shell included, unless `-a` is given, so there only calls with `-a` are checked.
+
 Fails open: any error prints nothing and exits 0.
 """
 
@@ -127,12 +130,23 @@ def matches(pat: str, text: str, ignore_case: bool) -> bool:
         return (pat.lower() in text.lower()) if ignore_case else (pat in text)
 
 
-def self_matches(cmd: str) -> list:
-    """The calls in `cmd` whose pattern matches the command's own text."""
+def sees_own_shell(flags: str, platform: str | None = None) -> bool:
+    """Can a call with these flags list its own calling shell? procps (Linux, WSL) never leaves
+    it out. BSD pgrep/pkill (macOS) leave out their ancestors unless `-a` is given."""
+    if (platform or sys.platform) == "darwin":
+        return "a" in flags
+    return True
+
+
+def self_matches(cmd: str, platform: str | None = None) -> list:
+    """The calls in `cmd` whose pattern matches the command's own text and that can see their own
+    shell on `platform` (default: this machine's `sys.platform`)."""
     hits = []
     for call in find_calls(cmd):
         if "f" not in call.flags or "x" in call.flags or "v" in call.flags:
             continue  # without -f only process names are matched; -x needs the whole line; -v inverts
+        if not sees_own_shell(call.flags, platform):
+            continue
         if call.pattern.dynamic or not call.pattern.text:
             continue
         if matches(call.pattern.text, cmd, "i" in call.flags):
@@ -201,31 +215,34 @@ WAIT = (
 )
 
 
-def decide(event: dict, cfg: dict) -> str | None:
-    """The deny reason for this tool call, or None to let it run."""
+def decide(event: dict, cfg: dict, platform: str | None = None) -> str | None:
+    """The deny reason for this tool call, or None to let it run. `platform` is a `sys.platform`
+    value (default: this machine's)."""
     if event.get("tool_name") not in ("Bash", "Monitor"):
         return None
     cmd = (event.get("tool_input") or {}).get("command")
     if not isinstance(cmd, str) or ("pgrep" not in cmd and "pkill" not in cmd):
         return None
-    hits = self_matches(cmd)
+    hits = self_matches(cmd, platform)
     if not hits:
         return None
     call = hits[0]
     shown = f"`{call.tool} -{call.flags} {call.pattern.raw}`"
     reason = f"roommates self-match guard: {shown} matches this command's own text. {HOW}"
     fix = fixed_command(cmd, call)
-    if fix is not None and not self_matches(fix):
+    if fix is not None and not self_matches(fix, platform):
         if len(fix) > 1500:
             fix = fix[:1500] + " ..."
         reason += f" Bracket one letter so the pattern no longer matches itself:\n{fix}\n"
-    elif "[" in call.pattern.text or (fix is not None and self_matches(fix)):
+    elif "[" in call.pattern.text or (fix is not None and self_matches(fix, platform)):
         reason += (
             " A bracketed pattern doesn't help here: the bare name also appears elsewhere in this command "
             "(for example, the same command starts the job). Start the job in a separate call."
         )
     else:
         reason += " Bracket one letter of the pattern (`pgrep -f '[j]ob.py'`) and keep the bare name out of the rest of the command."
+    if (platform or sys.platform) == "darwin":
+        reason += " On macOS, dropping `-a` also works: without it pgrep and pkill skip their own calling shell."
     return reason + " " + WAIT
 
 

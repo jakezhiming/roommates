@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 import uuid
 
 import pytest
@@ -86,17 +87,40 @@ ALLOW = [
 ]
 
 
-@pytest.mark.parametrize("cmd", DENY)
-def test_denies(cmd):
-    assert g.self_matches(cmd), cmd
-    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {})
-    assert reason and "matches this command's own text" in reason
+# BSD pgrep/pkill (macOS) leave out their own ancestors unless -a is given, so of the DENY cases
+# only these still match their shell there.
+DENY_ON_MACOS = [
+    "while pgrep -af 'app.workers.export' >/dev/null; do sleep 10; done",
+    "pgrep -fa replay | cut -c1-120",
+    "pkill -f '^python3 -c busy$' ; sleep 0.5; pgrep -af \"busy loop\" || echo none; echo busy loop",
+    "until ! pgrep -a -f job.py; do sleep 1; done",
+    "pkill -af worker.py",
+]
+PLATFORMS = ["linux", "darwin"]
 
 
+def test_macos_cases_are_deny_cases():
+    assert set(DENY_ON_MACOS[:3]) <= set(DENY)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+@pytest.mark.parametrize("cmd", DENY + DENY_ON_MACOS[3:])
+def test_denies(cmd, platform):
+    want = platform == "linux" or cmd in DENY_ON_MACOS
+    assert bool(g.self_matches(cmd, platform)) == want, cmd
+    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {}, platform)
+    if want:
+        assert reason and "matches this command's own text" in reason
+        assert ("dropping `-a`" in reason) == (platform == "darwin")
+    else:
+        assert reason is None
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
 @pytest.mark.parametrize("cmd", ALLOW)
-def test_allows(cmd):
-    assert not g.self_matches(cmd), cmd
-    assert g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {}) is None
+def test_allows(cmd, platform):
+    assert not g.self_matches(cmd, platform), cmd
+    assert g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {}, platform) is None
 
 
 @pytest.mark.parametrize(
@@ -108,7 +132,7 @@ def test_odd_input_never_raises(cmd):
 
 def test_monitor_tool_is_checked_and_others_are_not():
     cmd = "until ! pgrep -f job.py; do sleep 1; done; echo done"
-    assert g.decide({"tool_name": "Monitor", "tool_input": {"command": cmd, "description": "x"}}, {})
+    assert g.decide({"tool_name": "Monitor", "tool_input": {"command": cmd, "description": "x"}}, {}, "linux")
     assert g.decide({"tool_name": "Read", "tool_input": {"command": cmd}}, {}) is None
     assert g.decide({"tool_name": "Bash", "tool_input": {"command": 42}}, {}) is None
     assert g.decide({"tool_name": "Bash"}, {}) is None
@@ -129,17 +153,17 @@ def test_monitor_tool_is_checked_and_others_are_not():
     ],
 )
 def test_reason_gives_fixed_command(cmd, fixed):
-    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {})
+    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {}, "linux")
     assert "\n" + fixed + "\n" in reason
-    assert not g.self_matches(fixed)
+    assert not g.self_matches(fixed, "linux")
 
 
 def test_reason_when_bare_name_is_elsewhere():
     cmd = "python3 job.py & until ! pgrep -f '[j]ob.py'; do sleep 3; done"
-    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {})
+    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {}, "linux")
     assert "bare name also appears elsewhere" in reason
     cmd = "python3 job.py & until ! pgrep -f job.py; do sleep 3; done"
-    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {})
+    reason = g.decide({"tool_name": "Bash", "tool_input": {"command": cmd}}, {}, "linux")
     assert "bare name also appears elsewhere" in reason
 
 
@@ -182,7 +206,8 @@ def test_parse_call(args, pattern, flags):
 
 
 def test_hook_denies_through_stdin(env):
-    r = env.run("self_match_guard.py", {"tool_name": "Bash", "tool_input": {"command": "pkill -f job.py"}})
+    # -a: denied on every platform (on macOS it brings the calling shell back into the match)
+    r = env.run("self_match_guard.py", {"tool_name": "Bash", "tool_input": {"command": "pgrep -af job.py; echo"}})
     assert r.returncode == 0
     assert decision(r.stdout)[0] == "deny"
 
@@ -202,7 +227,8 @@ def test_fails_open_on_bad_config(env):
 
 
 def test_kill_switches(env):
-    event = {"tool_name": "Bash", "tool_input": {"command": "pkill -f job.py"}}
+    event = {"tool_name": "Bash", "tool_input": {"command": "pgrep -af job.py; echo"}}
+    assert env.run("self_match_guard.py", event).stdout != ""  # denied with no switch set
     assert env.run("self_match_guard.py", event, ROOMMATES_DISABLE="self-match-guard").stdout == ""
     assert env.run("self_match_guard.py", event, ROOMMATES_DISABLE="all").stdout == ""
     env.write_config("[hooks]\nself-match-guard = false\n")
@@ -210,13 +236,18 @@ def test_kill_switches(env):
 
 
 @pytest.mark.skipif(not shutil.which("pgrep"), reason="pgrep not installed")
-def test_the_trap_is_real():
-    """The gotcha itself, on this machine: a `bash -c` shell holding a pattern finds itself, and the
-    bracketed pattern does not. Only pgrep (read-only) is run. The pgrep call is not the shell's last
-    command, as in a real wait loop: some shells (macOS bash) exec a lone last command in place of
-    the shell, which would leave no shell to find."""
+@pytest.mark.skipif(sys.platform != "darwin" and not sys.platform.startswith("linux"), reason="Linux or macOS only")
+def test_the_trap_is_real_and_the_guard_agrees():
+    """The gotcha itself, on this machine, and the guard's verdict on the same commands. Only pgrep
+    (read-only) is run. procps pgrep (Linux, WSL) finds its own calling shell; BSD pgrep (macOS)
+    leaves its ancestors out unless -a is given. The pgrep call is not the shell's last command, as
+    in a real wait loop: some shells (macOS bash) exec a lone last command in place of the shell,
+    which would leave no shell to find."""
     name = "rm-probe-" + uuid.uuid4().hex[:12]
-    plain = subprocess.run(["bash", "-c", f"pgrep -f {name} >/dev/null; rc=$?; exit $rc"], check=False)
-    bracketed = subprocess.run(["bash", "-c", f"pgrep -f '[{name[0]}]{name[1:]}' >/dev/null; rc=$?; exit $rc"], check=False)
-    assert plain.returncode == 0  # found a process: its own shell
-    assert bracketed.returncode == 1  # found nothing
+    bracketed = f"'[{name[0]}]{name[1:]}'"
+    found = {}
+    for label, args in (("plain", f"-f {name}"), ("with -a", f"-a -f {name}"), ("bracketed", f"-f {bracketed}")):
+        cmd = f"pgrep {args} >/dev/null; rc=$?; exit $rc"
+        found[label] = subprocess.run(["bash", "-c", cmd], check=False).returncode == 0
+        assert bool(g.self_matches(cmd)) == found[label], (label, cmd)
+    assert found == {"plain": sys.platform != "darwin", "with -a": True, "bracketed": False}
