@@ -86,12 +86,16 @@ The shared Chrome isn't a service; start it once per boot, from a session or you
 
 ```
 $ browser-up
-up: started Chrome/147.0.7727.15 on http://localhost:9222 (pid 48213), profile ~/.local/share/roommates/chrome-profile
+up: started Chrome/147.0.7727.15 on http://127.0.0.1:9222 (pid 48213), profile ~/.local/share/roommates/chrome-profile
 $ browser-mcp --install             # once: installs the pinned @playwright/mcp
 $ roommates services install browser-mcp
 ```
 
-It uses its own profile, not your everyday one, so agents never see your logins. If you skipped
+It uses its own profile, not your everyday one, so agents never see your logins. To watch the
+windows you need a display; on a machine without one (a server, a container), use
+`browser-up --headless`. On Linux, use Google Chrome or a Chromium that isn't a snap: Ubuntu's
+`chromium-browser` package installs a snap, which I haven't tested with a profile under a hidden
+folder. If you skipped
 the service, run `browser-mcp` in a spare terminal instead. Then start a new session: `/mcp`
 should list the plugin's `browser` server as connected.
 
@@ -123,6 +127,13 @@ roommates-sessions  0.1.0, installed: ~/.claude/plugins/cache/roommates/roommate
 (Trimmed from a run with every plugin installed and nothing set up yet. The five warnings were
 all setup still to do: `~/.local/bin` not on PATH, Chrome not started, the shared browser server
 not installed, no worktree roots, no session transcripts yet.)
+
+A full report, from a machine with the browser set up but no Docker:
+
+![roommates doctor output: a header with the platform and config path, then each of the seven plugins with its ok lines (python, config, node, chrome, cdp, the MCP server, hooks, thresholds, shims) and three warnings (earlyoom not installed, no Docker or Podman, no session transcripts), ending 43 ok, 3 warn, 0 fail](../assets/doctor.png)
+
+It was rendered in the demo container from a repo checkout (`roommates doctor --from-checkout`),
+which is why it says `checkout:` instead of `installed:` and that Claude Code isn't on PATH.
 
 - `ok` is fine. `warn` means something optional is missing or looks off; the line says what and
   usually how to fix it. `fail` means a plugin won't work until you fix it, and the command

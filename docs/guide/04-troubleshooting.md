@@ -14,7 +14,7 @@ browser-mcp --status       # is @playwright/mcp installed at the pinned version,
 roommates services status  # is the roommates-browser-mcp service running?
 ```
 
-- `down: nothing answers on http://localhost:9222`: run `browser-up`. Chrome isn't a service,
+- `down: nothing answers on http://127.0.0.1:9222`: run `browser-up`. Chrome isn't a service,
   so this is needed again after every reboot.
 - `installed: no`: run `browser-mcp --install`.
 - The server isn't answering: start the service (`roommates services install browser-mcp`), or

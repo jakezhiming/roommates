@@ -6,6 +6,13 @@ orange frame and a pill with the session's title and current step, the human's m
 don't reach the page, and an orange cursor shows where the agent clicks. The human can click
 **Take control** at any time and **Hand back** when done.
 
+<p><img src="../assets/lock-closeup.png" width="49%" alt="A Demo Shop window locked by the session 'demo: checkout flow': an orange frame, a pill reading 'Claude: Adding the wool throw to the cart' with a Take control button, and the orange cursor and ring on an Add to cart button"> <img src="../assets/human-control.png" width="49%" alt="The same window after Take control: the pill is green and reads 'You have control' with a Hand back button, and the person's own pointer is on the page"></p>
+
+*Left, a window while its session drives: the frame, the pill with the session's step, the
+cursor mid-click. Right, the same window after the person clicked Take control. Both are frames
+from the demo recording ([`scripts/record-demo/`](../../scripts/record-demo/README.md)), where a
+script stands in for the session.*
+
 It builds on `@playwright/mcp` (pinned to 0.0.86), which already has the HTTP transport, CDP
 attach, init scripts and the devtools tools. What it adds is what only matters when several
 sessions share one visible browser with a person watching it.
@@ -157,8 +164,9 @@ refuses until they click **Hand back** (or the agent passes `--take` because the
 
 #### Evidence for the design
 
-The design was settled by experiment in headless Chromium. Apart from the first probe, the tests
-in `tests/browser/` repeat each of these with Playwright 1.66 and the pinned `@playwright/mcp`.
+The design was settled by experiment in headless Chromium. Apart from the first probe and the
+no-hole comparison, the tests in `tests/browser/` repeat each of these with the pinned
+`@playwright/mcp` and `playwright-core` 1.66.0-alpha (both pinned in `tests/browser/package.json`).
 
 - **Ignoring input at the browser level is out.** A first probe (Playwright 1.65): with CDP
   `Input.setIgnoreInputEvents` on, Playwright's `click` reports success but never reaches the
@@ -178,7 +186,7 @@ in `tests/browser/` repeat each of these with Playwright 1.66 and the pinned `@p
   for the human, doesn't. No tool needed a fallback.
 - **The shield keeps a 2 px hole under the agent's mouse.** Chrome re-checks hover after layout,
   so when the shield comes back after a hover, a CSS `:hover` menu the agent opened would close at
-  once. Measured with a copy of the overlay without the hole: the menu item was hidden 400 ms
+  once. A copy of the overlay without the hole, tried once by hand, hid the menu item right
   after `locator.hover()`; with the hole it stays visible (`e2e.test.mjs` checks the latter). A
   human click that lands exactly on that hole is still cancelled by the window listeners.
 - **The timing fallback is for the cursor only.** Telling the agent by timing (one isolated
@@ -302,6 +310,11 @@ The Node tests need Playwright's Chromium (`npx playwright install chromium`) an
 message without it. They launch it headless with a temp profile on a free port; they never touch
 another Chrome. The human is simulated by raw CDP `Input.*` events from a second connection.
 
-**Not tested**: macOS; Windows Chrome from WSL2; Linux Chrome under WSLg; a headed Chrome; a real
-mouse and keyboard (all human input in the tests is CDP); the systemd and launchd services; how
-`browser_annotate` and the Playwright dashboard behave with the lock on.
+The demo recording (`scripts/record-demo/`) adds what the tests don't: a headed Chromium under
+Xvfb, three processes each holding its own lease and MCP connection, and real X input from
+`xdotool` for the person (a blocked click, **Take control**, scrolling, **Hand back**).
+
+**Not tested**: macOS; Windows Chrome from WSL2; Linux Chrome under WSLg; a physical mouse and
+keyboard on a real desktop (the tests use CDP input, the recording `xdotool`); the systemd and
+launchd services; how `browser_annotate` and the Playwright dashboard behave with the lock on;
+a live Claude Code session driving the browser through the installed plugin.

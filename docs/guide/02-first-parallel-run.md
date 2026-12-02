@@ -9,6 +9,7 @@ Make Demo Shop a repo of its own, and tell `dev-server` how to start it:
 
 ```sh
 git clone https://github.com/jakezhiming/roommates /tmp/roommates
+mkdir -p ~/code
 cp -r /tmp/roommates/examples/demo-app ~/code/demo-shop
 cd ~/code/demo-shop
 printf '[dev_server.shop]\ncmd = ["python3", "server.py"]\nport = 8765\n' > .roommates.toml
@@ -91,7 +92,9 @@ DSN=postgresql://postgres:postgres@127.0.0.1:55400/test
 $ psql "$(test-pg dsn)" -c 'select 1'
 ```
 
-It lives in RAM, listens on 127.0.0.1 only, and no other session's tests can touch it. In a real
+The `psql` line needs the Postgres client (`postgresql-client` on Debian and Ubuntu, `libpq` on
+Homebrew); without it, `test-pg ls` shows the container running. The database lives in RAM,
+listens on 127.0.0.1 only, and no other session's tests can touch it. In a real
 project, `--migrate "npm run db:migrate"` applies this branch's migrations first.
 
 ## The memory guard
