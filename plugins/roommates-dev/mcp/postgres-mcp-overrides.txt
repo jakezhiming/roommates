@@ -1,0 +1,4 @@
+# Passed to `uv tool install --overrides` by `pg-mcp install`.
+# postgres-mcp 0.3.0 pins pglast==7.2.0, which is no longer on PyPI; upstream has since moved to
+# pglast>=7.20,<8. The 7.x AST that postgres-mcp and the launcher use is the same.
+pglast==7.25

@@ -75,9 +75,10 @@ class Helpers:
     port_open = staticmethod(port_open)
     wait_for = staticmethod(wait_for)
     pid_running = staticmethod(pid_running)
+    make_env = staticmethod(lambda base: make_env(base))
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def h():
     return Helpers
 
@@ -113,29 +114,32 @@ class Env(dict):
         return os.path.join(self["XDG_STATE_HOME"], "roommates", *parts)
 
 
-@pytest.fixture
-def denv(tmp_path, monkeypatch) -> Env:
-    """Isolated HOME/XDG dirs, a fixed session id, and the agent markers dev-server strips."""
+def make_env(base) -> Env:
+    """An environment with its own HOME and XDG dirs under `base` (a pathlib.Path)."""
     env = Env(os.environ)
     for k in list(env):
         if k.startswith(("CLAUDE", "ROOMMATES_", "UV_TOOL")) or k in ("AI_AGENT",):
             del env[k]
-    env.tmp = str(tmp_path)
+    env.tmp = str(base)
     for k, sub in (("HOME", "home"), ("XDG_STATE_HOME", "state"), ("XDG_CACHE_HOME", "cache"), ("XDG_CONFIG_HOME", "config")):
-        d = tmp_path / sub
+        d = base / sub
         d.mkdir()
         env[k] = str(d)
     env["CLAUDE_CODE_SESSION_ID"] = SESSION
     env["CLAUDE_PID"] = str(os.getpid())  # leases owned by this live test process
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+@pytest.fixture
+def denv(tmp_path, monkeypatch) -> Env:
+    """Isolated HOME/XDG dirs, a fixed session id, and the agent markers dev-server strips."""
+    env = make_env(tmp_path)
     for k in [k for k in os.environ if k.startswith(("CLAUDE", "ROOMMATES_")) or k == "AI_AGENT"]:
         monkeypatch.delenv(k, raising=False)
     for k in ("HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID"):
         monkeypatch.setenv(k, env[k])
     return env
-
-
-_loaded: dict = {}
 
 
 @pytest.fixture
