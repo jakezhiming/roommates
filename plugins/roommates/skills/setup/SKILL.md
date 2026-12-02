@@ -79,8 +79,10 @@ runs. Ask which ones to install (none is a fine answer). For the chosen ones run
 `roommates services install <names> --dry-run`, show the unit files and commands it prints, ask,
 then run it without `--dry-run`.
 
-If it says systemd isn't running in WSL, relay its steps (`/etc/wsl.conf`, `[boot]`,
-`systemd=true`, then `wsl.exe --shutdown`), say these need sudo and a WSL restart, and move on.
+If the dry run ends with a note that systemd isn't running, don't run the install. In WSL, relay
+its steps (`/etc/wsl.conf`, `[boot]`, `systemd=true`, then `wsl.exe --shutdown`), say these need
+sudo and a WSL restart; elsewhere, say the commands can run under their own init system or cron.
+Then move on.
 
 ## 6. Check and finish
 

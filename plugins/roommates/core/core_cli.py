@@ -293,8 +293,15 @@ def cmd_services(args, ap) -> int:
     if args.action == "list":
         return _services_list(services, cfg, args.json)
     mgr = core_services.manager()
+    note = None
     if mgr.startswith("no:"):
-        rc.die(mgr[3:])
+        # Without systemd, a dry run still shows the units it would write (the setup skill shows
+        # them before asking), and `uninstall --all` with nothing installed has nothing to do.
+        linux = rc.platform_name() in ("linux", "wsl")
+        nothing_installed = args.action == "uninstall" and args.all and not core_services.installed_names("systemd")
+        if not (linux and args.action in ("install", "uninstall") and (args.dry_run or nothing_installed)):
+            rc.die(mgr[3:])
+        note, mgr = mgr[3:], "systemd"
     if args.action == "status":
         rows = core_services.status(services, cfg, mgr)
         if args.json:
@@ -336,9 +343,13 @@ def cmd_services(args, ap) -> int:
         print(n)
     if not plan.writes and not plan.deletes and not plan.cmds:
         print("nothing to do")
+        if note:
+            print(f"note: {note}")
         return 0
     if args.dry_run:
         print("\n".join(plan.show()))
+        if note:
+            print(f"note: {note}")
         return 0
     lines, ok = plan.apply()
     print("\n".join(lines))

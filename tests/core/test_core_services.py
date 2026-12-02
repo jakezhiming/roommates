@@ -375,7 +375,7 @@ def test_uninstall_by_name(env, alpha, cli, linux):
 def test_wsl_without_systemd(env, alpha, cli, monkeypatch):
     monkeypatch.setattr(rc, "platform_name", lambda: "wsl")
     monkeypatch.setattr(cs, "systemd_booted", lambda: False)
-    for args in (("install", "alpha-sweep"), ("install", "alpha-sweep", "--dry-run"), ("status",)):
+    for args in (("install", "alpha-sweep"), ("status",)):
         code, out, err = cli("services", *args)
         assert code == 1
         assert "systemd=true" in err and "wsl.exe --shutdown" in err and "[boot]" in err
@@ -389,6 +389,33 @@ def test_linux_without_systemd(env, alpha, cli, monkeypatch):
     monkeypatch.setattr(cs, "systemd_booted", lambda: False)
     code, _, err = cli("services", "install", "alpha-sweep")
     assert code == 1 and "systemd isn't running here" in err
+
+
+@pytest.mark.parametrize("plat", ["linux", "wsl"])
+def test_dry_run_without_systemd_still_shows_the_units(env, alpha, cli, monkeypatch, plat):
+    """The setup skill shows the unit files before asking; that works in a container or a WSL
+    distro without systemd too, followed by why they wouldn't run."""
+    monkeypatch.setattr(rc, "platform_name", lambda: plat)
+    monkeypatch.setattr(cs, "systemd_booted", lambda: False)
+    code, out, err = cli("services", "install", "--all", "--dry-run")
+    assert code == 0, err
+    assert "roommates-alpha-sweep.timer" in out and "ExecStart=" in out
+    assert "note: systemd isn't running" in out
+    assert not os.path.exists(env.unit_dir) and env.calls() == []
+    code, out, err = cli("services", "uninstall", "--all", "--dry-run")
+    assert code == 0 and "nothing to do" in out and "note: systemd isn't running" in out
+
+
+def test_uninstall_all_without_systemd_and_nothing_installed(env, alpha, cli, monkeypatch):
+    monkeypatch.setattr(rc, "platform_name", lambda: "linux")
+    monkeypatch.setattr(cs, "systemd_booted", lambda: False)
+    code, out, _ = cli("services", "uninstall", "--all")
+    assert code == 0 and "nothing to do" in out
+    os.makedirs(env.unit_dir)
+    with open(os.path.join(env.unit_dir, "roommates-alpha-sweep.timer"), "w") as fh:
+        fh.write(cs.MARK + "\n")
+    code, _, err = cli("services", "uninstall", "--all")
+    assert code == 1 and "systemd isn't running here" in err  # files there, but nothing can stop them
 
 
 # ---------------------------------------------------------------------------------------------
