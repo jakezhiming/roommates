@@ -179,6 +179,58 @@ def test_memory_reads_something():
     assert m["total"] > 0 and 0 < m["available"] <= m["total"]
 
 
+def write_cgroup(root, **files):
+    for name, text in files.items():
+        p = root / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+
+def test_cgroup_memory_v2_v1_and_none(tmp_path):
+    v2 = tmp_path / "v2"
+    write_cgroup(
+        v2, **{"memory.max": "4294967296\n", "memory.current": "3000000000\n", "memory.stat": "anon 1\ninactive_file 1000000000\n"}
+    )
+    assert rc.cgroup_memory(str(v2)) == {"limit": 4 * rc.GB, "used": 2_000_000_000}
+    write_cgroup(v2, **{"memory.swap.max": "0\n", "memory.swap.current": "0\n"})
+    assert rc.cgroup_memory(str(v2))["swap_limit"] == 0
+    unlimited = tmp_path / "max"
+    write_cgroup(unlimited, **{"memory.max": "max\n", "memory.current": "5\n"})
+    assert rc.cgroup_memory(str(unlimited)) is None
+    v1 = tmp_path / "v1"
+    write_cgroup(
+        v1,
+        **{
+            "memory/memory.limit_in_bytes": str(2 * rc.GB),
+            "memory/memory.usage_in_bytes": str(rc.GB),
+            "memory/memory.stat": "total_inactive_file 1073741824\n",
+        },
+    )
+    assert rc.cgroup_memory(str(v1)) == {"limit": 2 * rc.GB, "used": 0}
+    (v1 / "memory" / "memory.limit_in_bytes").write_text(str(2**63 - 4096))
+    assert rc.cgroup_memory(str(v1)) is None
+    assert rc.cgroup_memory(str(tmp_path / "nothing")) is None
+
+
+def test_memory_is_capped_by_a_container_limit(tmp_path, monkeypatch):
+    """In a container with --memory 4g, /proc/meminfo shows the host's 32 GB: the guard would
+    think it had 20 GB free."""
+    host = {"MemTotal": 32 * rc.GB, "MemAvailable": 20 * rc.GB, "SwapTotal": 8 * rc.GB, "SwapFree": 8 * rc.GB}
+    monkeypatch.setattr(rc, "_meminfo", lambda: dict(host))
+    monkeypatch.setattr(rc.sys, "platform", "linux")
+    root = tmp_path / "cg"
+    write_cgroup(root, **{"memory.max": str(4 * rc.GB), "memory.current": str(3 * rc.GB), "memory.stat": "inactive_file 0\n"})
+    monkeypatch.setattr(rc, "CGROUP_ROOT", str(root))
+    m = rc.memory()
+    assert (m["total"], m["available"], m["cgroup_limit"]) == (4 * rc.GB, rc.GB, 4 * rc.GB)
+    assert m["swap_free"] == 8 * rc.GB  # no swap limit set: the host's
+    write_cgroup(root, **{"memory.swap.max": str(rc.GB), "memory.swap.current": str(rc.GB // 2)})
+    assert rc.memory()["swap_free"] == rc.GB // 2
+    write_cgroup(root, **{"memory.max": "max"})
+    m = rc.memory()
+    assert m["total"] == 32 * rc.GB and "cgroup_limit" not in m
+
+
 def test_proc_start_and_alive():
     me = os.getpid()
     tok = rc.proc_start(me)

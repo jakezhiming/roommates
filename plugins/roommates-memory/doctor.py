@@ -74,7 +74,9 @@ def checks() -> list:
     plat = rc.platform_name()
     res.append(("ok" if plat in ("linux", "wsl", "macos") else "fail", "platform", rc.describe_platform()))
     if plat in ("linux", "wsl"):
-        res.append(("ok" if os.access("/proc/meminfo", os.R_OK) else "fail", "memory source", "/proc/meminfo"))
+        cg = rc.cgroup_memory()
+        source = "/proc/meminfo" + (f", capped by the cgroup limit ({rc.gb(cg['limit'])})" if cg else "")
+        res.append(("ok" if os.access("/proc/meminfo", os.R_OK) else "fail", "memory source", source))
     elif plat == "macos":
         missing = [t for t in ("vm_stat", "sysctl", "ps") if not shutil.which(t)]
         res.append(("fail" if missing else "ok", "memory source", f"missing {', '.join(missing)}" if missing else "vm_stat, sysctl, ps"))
