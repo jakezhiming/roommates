@@ -533,14 +533,56 @@ def _meminfo() -> dict:
     return out
 
 
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def cgroup_memory(root: str | None = None) -> dict | None:
+    """This process's cgroup memory limit, when one is set (a container started with --memory):
+    {limit, used} in bytes, plus swap_limit and swap_used when cgroup v2 limits swap. `used`
+    leaves out inactive file cache, which the kernel reclaims before it hits the limit. None
+    when there's no limit (the usual case on a desktop) or it can't be read."""
+    root = root or CGROUP_ROOT
+
+    def read(name: str) -> str | None:
+        try:
+            with open(os.path.join(root, name), encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError:
+            return None
+
+    def stat(name: str, key: str) -> int:
+        for line in (read(name) or "").splitlines():
+            k, _, v = line.partition(" ")
+            if k == key and v.strip().isdigit():
+                return int(v)
+        return 0
+
+    limit = read("memory.max")  # cgroup v2
+    if limit is not None:
+        used = read("memory.current")
+        if not limit.isdigit() or not used or not used.isdigit():
+            return None  # "max": no limit
+        out = {"limit": int(limit), "used": max(0, int(used) - stat("memory.stat", "inactive_file"))}
+        swap_max, swap_cur = read("memory.swap.max"), read("memory.swap.current")
+        if swap_max and swap_max.isdigit() and swap_cur and swap_cur.isdigit():
+            out["swap_limit"], out["swap_used"] = int(swap_max), int(swap_cur)
+        return out
+    limit = read("memory/memory.limit_in_bytes")  # cgroup v1: a huge number means no limit
+    used = read("memory/memory.usage_in_bytes")
+    if limit and limit.isdigit() and int(limit) < 2**60 and used and used.isdigit():
+        return {"limit": int(limit), "used": max(0, int(used) - stat("memory/memory.stat", "total_inactive_file"))}
+    return None
+
+
 def _sysctl(name: str) -> int:
     return int(subprocess.run(["sysctl", "-n", name], capture_output=True, text=True, check=True).stdout.strip())
 
 
 def memory() -> dict:
     """Bytes: total, available (what can be used without swapping), swap_total, swap_free.
-    Linux and WSL read /proc/meminfo; macOS uses sysctl and vm_stat (free + inactive +
-    purgeable + speculative pages count as available)."""
+    Linux and WSL read /proc/meminfo, capped by the cgroup memory limit when there is one (inside
+    a container /proc/meminfo shows the host's RAM; `cgroup_limit` is then set); macOS uses
+    sysctl and vm_stat (free + inactive + purgeable + speculative pages count as available)."""
     if sys.platform == "darwin":
         total = _sysctl("hw.memsize")
         page = _sysctl("hw.pagesize")
@@ -561,12 +603,21 @@ def memory() -> dict:
             pass
         return {"total": total, "available": min(avail, total), "swap_total": swap_total, "swap_free": swap_free}
     mi = _meminfo()
-    return {
+    mem = {
         "total": mi.get("MemTotal", 0),
         "available": mi.get("MemAvailable", mi.get("MemFree", 0)),
         "swap_total": mi.get("SwapTotal", 0),
         "swap_free": mi.get("SwapFree", 0),
     }
+    cg = cgroup_memory()
+    if cg and cg["limit"] < mem["total"]:
+        mem["cgroup_limit"] = cg["limit"]
+        mem["total"] = cg["limit"]
+        mem["available"] = min(mem["available"], max(0, cg["limit"] - cg["used"]))
+        if "swap_limit" in cg:
+            mem["swap_total"] = min(mem["swap_total"], cg["swap_limit"])
+            mem["swap_free"] = min(mem["swap_free"], max(0, cg["swap_limit"] - cg["swap_used"]))
+    return mem
 
 
 GB = 1024**3

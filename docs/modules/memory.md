@@ -40,13 +40,13 @@ mem-watch has to stop anything. The minimums keep a small machine from running w
 all, and the maximums keep a big one from refusing work while it still has gigabytes free.
 They are a starting point, not a measurement; set a number in the config to override any of them.
 
-**In a container**, check the total RAM on `doctor`'s `thresholds` line. On Linux the numbers
-come from `/proc/meminfo`, which inside a container shows the host's memory, not the
-container's limit: a `--memory 4g` container on a 19.5 GB host reported 19.5 GB. If the line
-shows the host's RAM, the guard is counting gigabytes the container can't use, and setting the
-thresholds doesn't fix that, since the free memory it reads is the host's too. There, rely on
-the container's own limit and set `hold_heavy = false`; the worker cap and the fan-out rule
-still help.
+**In a container**, `/proc/meminfo` shows the host's memory, not the container's limit, so on
+Linux the guard also reads the cgroup memory limit (`/sys/fs/cgroup/memory.max`, or cgroup v1's
+`memory.limit_in_bytes`) and uses the smaller: total RAM is the limit, and free RAM is at most
+the limit minus what the container uses (not counting file cache the kernel can drop). In a
+`--memory 4g` container on a 19.5 GB host, the thresholds are worked out for 4 GB. `doctor`'s
+`memory source` line says when a limit is in effect. I've tested this against sample cgroup
+files, not inside a real container.
 
 ## Rule: cap test-runner workers
 
