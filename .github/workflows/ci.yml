@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+  workflow_dispatch: # run the full set by hand (Actions tab, "Run workflow")
   pull_request:
     # A PR that only touches prose doesn't need the test matrix. Skill files (plugins/**/SKILL.md)
     # are not listed: they are code to Claude Code and go through plugin validation.
@@ -49,8 +50,10 @@ jobs:
     #   it is the interpreter roommates must support (macOS ships 3.9). The Intel macos-13 image
     #   with newer 3.9 builds has been retired.
     #
-    # macOS minutes cost 10x Linux minutes on private repos, so pull requests run macOS on Python
-    # 3.9 only (the version macOS ships); pushes to main run the full matrix.
+    # While the repo is private, Actions minutes are limited and macOS minutes count 10x, so CI
+    # runs a reduced set: Linux on Python 3.12 only. Run `scripts/check` (and `--python 3.9`)
+    # locally before pushing. A public repo, or a manual run, gets the full matrix; even then pull
+    # requests run macOS on Python 3.9 only (the version macOS ships).
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -58,6 +61,9 @@ jobs:
         os: [ubuntu-24.04, macos-15]
         python: ["3.9", "3.12"]
         exclude:
+          - os: ${{ (github.event.repository.private && github.event_name != 'workflow_dispatch') && 'macos-15' || 'none' }}
+          - os: ${{ (github.event.repository.private && github.event_name != 'workflow_dispatch') && 'ubuntu-24.04' || 'none' }}
+            python: "3.9"
           - os: ${{ github.event_name == 'pull_request' && 'macos-15' || 'none' }}
             python: "3.12"
     steps:
@@ -76,6 +82,8 @@ jobs:
 
   browser-e2e:
     name: Browser tests (Node)
+    # Skipped while the repo is private (see the test job); scripts/check runs it locally.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -118,6 +126,8 @@ jobs:
 
   validate:
     name: Plugin manifests
+    # Skipped while the repo is private (see the test job); scripts/check runs it locally.
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     env:
       # No login is needed to validate; keep the CLI from calling home or updating itself.
