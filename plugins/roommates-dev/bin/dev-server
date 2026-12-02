@@ -566,7 +566,11 @@ def cmd_ls(args: argparse.Namespace) -> int:
                 print(f"{'':<14} env {' '.join(f'{k}={v}' for k, v in sorted(s['env'].items()))}")
         print("(* this session; ? not listening yet)")
     for u in untracked:
-        who = f"pid {u['pid']} ({(u['cmd'] or '?')[:80]}), cwd {rc.contract_home(u['cwd']) or '?'}" if u["pid"] else "an uninspectable process"
+        who = (
+            f"pid {u['pid']} ({(u['cmd'] or '?')[:80]}), cwd {rc.contract_home(u['cwd']) or '?'}"
+            if u["pid"]
+            else "an uninspectable process"
+        )
         print(f"port {u['port']}: untracked, {who}: not started by dev-server (likely started by hand)")
     return 0
 
@@ -583,7 +587,9 @@ def refuse_bare_stop(outside: list) -> int:
     if outside:
         sys.stderr.write("Servers started outside a session:\n")
         for d in outside:
-            sys.stderr.write(f"  {d.get('name')} (pid {d.get('pid')}, port {d.get('port') or '-'}, cwd {rc.contract_home(d.get('cwd', '?'))})\n")
+            sys.stderr.write(
+                f"  {d.get('name')} (pid {d.get('pid')}, port {d.get('port') or '-'}, cwd {rc.contract_home(d.get('cwd', '?'))})\n"
+            )
     else:
         sys.stderr.write("No servers were started outside a session.\n")
     sys.stderr.write("Name them (`dev-server stop web`), or use --cwd DIR or --all (tracked servers only).\n")
