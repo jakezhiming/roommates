@@ -76,24 +76,12 @@ def load_cfg() -> dict:
     return {}
 
 
-def project_file(start: str) -> str | None:
-    """The `.roommates.toml` that rc.load_project_config would read from `start`, or None."""
-    d = os.path.abspath(start)
-    while True:
-        f = os.path.join(d, ".roommates.toml")
-        if os.path.isfile(f):
-            return f
-        parent = os.path.dirname(d)
-        if os.path.exists(os.path.join(d, ".git")) or parent == d:
-            return None
-        d = parent
-
-
 def project_defaults(name: str, start: str) -> tuple:
     """([dev_server.<name>] table, the directory holding .roommates.toml) or ({}, None)."""
-    f = project_file(start)
-    if not f:
+    root = rc.project_root(start)
+    if not root:
         return {}, None
+    f = os.path.join(root, ".roommates.toml")
     try:
         with open(f, encoding="utf-8") as fh:
             proj = rc.parse_toml(fh.read())
@@ -280,11 +268,6 @@ def live_entries(reg: rc.Leases) -> list:
     return sorted(out, key=lambda d: d.get("created", 0))
 
 
-def home_short(path: str) -> str:
-    home = os.path.expanduser("~")
-    return "~" + path[len(home) :] if path == home or path.startswith(home + os.sep) else path
-
-
 def owner_text(port: int, entries: list) -> str:
     """Who holds `port`, in words, or '' when nothing does."""
     for d in entries:
@@ -292,7 +275,7 @@ def owner_text(port: int, entries: list) -> str:
             mine = " (this session)" if d.get("session") == rc.session_id() else ""
             return (
                 f"dev-server '{d.get('name')}' from session {rc.session_key(d.get('session', ''))}{mine}, "
-                f"cwd {home_short(d.get('cwd', '?'))}; stop it with `dev-server stop {d.get('name')}` from that session"
+                f"cwd {rc.contract_home(d.get('cwd', '?'))}; stop it with `dev-server stop {d.get('name')}` from that session"
             )
     procs = listeners(port)
     if not procs:
@@ -303,7 +286,7 @@ def owner_text(port: int, entries: list) -> str:
             parts.append("a process this user can't inspect (another user, a container or the host side of a VM)")
         else:
             cmd = p["cmd"][:100] or "?"
-            parts.append(f"pid {p['pid']} ({cmd}), cwd {home_short(p['cwd']) or '?'}")
+            parts.append(f"pid {p['pid']} ({cmd}), cwd {rc.contract_home(p['cwd']) or '?'}")
     return "; ".join(parts) + ": not started by dev-server (likely started by hand)"
 
 
@@ -578,12 +561,12 @@ def cmd_ls(args: argparse.Namespace) -> int:
         for s in servers:
             sess = s["session"] + ("*" if s["this_session"] else "")
             port = str(s["port"] or "-") + ("" if s["listening"] or not s["port"] else "?")
-            print(f"{s['name']:<14} {port:<6} {sess:<10} {_uptime(s['uptime_seconds']):<7} {home_short(s['cwd'] or '')}")
+            print(f"{s['name']:<14} {port:<6} {sess:<10} {_uptime(s['uptime_seconds']):<7} {rc.contract_home(s['cwd'] or '')}")
             if s["env"]:
                 print(f"{'':<14} env {' '.join(f'{k}={v}' for k, v in sorted(s['env'].items()))}")
         print("(* this session; ? not listening yet)")
     for u in untracked:
-        who = f"pid {u['pid']} ({(u['cmd'] or '?')[:80]}), cwd {home_short(u['cwd']) or '?'}" if u["pid"] else "an uninspectable process"
+        who = f"pid {u['pid']} ({(u['cmd'] or '?')[:80]}), cwd {rc.contract_home(u['cwd']) or '?'}" if u["pid"] else "an uninspectable process"
         print(f"port {u['port']}: untracked, {who}: not started by dev-server (likely started by hand)")
     return 0
 
@@ -600,7 +583,7 @@ def refuse_bare_stop(outside: list) -> int:
     if outside:
         sys.stderr.write("Servers started outside a session:\n")
         for d in outside:
-            sys.stderr.write(f"  {d.get('name')} (pid {d.get('pid')}, port {d.get('port') or '-'}, cwd {home_short(d.get('cwd', '?'))})\n")
+            sys.stderr.write(f"  {d.get('name')} (pid {d.get('pid')}, port {d.get('port') or '-'}, cwd {rc.contract_home(d.get('cwd', '?'))})\n")
     else:
         sys.stderr.write("No servers were started outside a session.\n")
     sys.stderr.write("Name them (`dev-server stop web`), or use --cwd DIR or --all (tracked servers only).\n")

@@ -260,7 +260,7 @@ def systemd_booted() -> bool:
 
 
 def unit_dir() -> str:
-    return os.path.join(rc._xdg("XDG_CONFIG_HOME", "~/.config"), "systemd", "user")
+    return os.path.join(rc.xdg_dir("XDG_CONFIG_HOME", "~/.config"), "systemd", "user")
 
 
 def agents_dir() -> str:

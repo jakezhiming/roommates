@@ -14,6 +14,8 @@ import json
 import os
 import re
 
+import roommates_common as rc
+
 MARKETPLACE = "roommates"
 CORE = "roommates"
 # config init stitches the examples in this order; other roommates* plugins follow, by name.
@@ -272,10 +274,7 @@ def full(name: str) -> str:
     return name if is_roommates(name) else f"{CORE}-{name}"
 
 
-def contract(path: str) -> str:
-    """A path with $HOME shown as ~, for output."""
-    home = os.path.expanduser("~")
-    return "~" + path[len(home) :] if home not in ("", "/") and (path == home or path.startswith(home + os.sep)) else path
+contract = rc.contract_home  # a path with $HOME shown as ~, for output
 
 
 _SAFE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")

@@ -28,7 +28,7 @@ def checks() -> list:
     py = shutil.which("python3")
     out.append(("ok", "python3", py) if py else ("fail", "python3", "not on PATH; the hooks, CLIs and shims all run python3"))
     path = rc.config_path()
-    shown = path.replace(os.path.expanduser("~"), "~", 1) if os.path.expanduser("~") not in ("", "/") else path
+    shown = rc.contract_home(path)
     try:
         cfg = rc.load_config()
     except (rc.TomlError, OSError, UnicodeDecodeError) as e:

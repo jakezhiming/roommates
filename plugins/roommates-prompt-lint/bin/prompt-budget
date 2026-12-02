@@ -165,20 +165,8 @@ def load_settings(cfg: dict) -> tuple:
 # ---------------------------------------------------------------------------------------------
 
 
-def home() -> str:
-    return os.path.expanduser("~")
-
-
-def claude_dir() -> str:
-    v = os.environ.get("CLAUDE_CONFIG_DIR", "")
-    return rc.expand(v) if v else os.path.join(home(), ".claude")
-
-
-def tilde(path: str) -> str:
-    h = home().rstrip("/")
-    if h and (path == h or path.startswith(h + "/")):
-        return "~" + path[len(h) :]
-    return path
+claude_dir = rc.claude_config_dir  # $CLAUDE_CONFIG_DIR, else ~/.claude
+tilde = rc.contract_home  # $HOME shown as ~
 
 
 def read_text(path: str) -> str:
@@ -206,12 +194,7 @@ def ancestors(path: str) -> list:
         d = parent
 
 
-def worktree_root(start: str) -> str | None:
-    """The checkout that contains `start` (a linked worktree's own root), or None."""
-    for d in reversed(ancestors(start)):
-        if os.path.exists(os.path.join(d, ".git")):
-            return d
-    return None
+worktree_root = rc.git_root  # the checkout that contains `start` (a linked worktree's own root)
 
 
 def repo_root(start: str) -> str | None:
@@ -612,7 +595,7 @@ class Scan:
             ep = d.get("enabledPlugins")
             if isinstance(ep, dict):
                 enabled.update(ep)
-        reg = read_json(os.path.join(claude_dir(), "plugins", "installed_plugins.json"))
+        reg = read_json(os.path.join(rc.claude_plugins_dir(), "installed_plugins.json"))
         plugins = reg.get("plugins", {}) if isinstance(reg.get("plugins"), dict) else {}
         roots = {os.path.realpath(r) for r in (self.project, worktree_root(self.project), repo_root(self.project)) if r}
         out = []
