@@ -59,11 +59,11 @@ Then the checks only the core can make:
 
 ```
 $ roommates doctor
-roommates 0.1.0 on linux (Linux 6.8.0, Python 3.12.3)
+roommates 1.0.0 on linux (Linux 6.8.0, Python 3.12.3)
 Claude Code: 2.1.0 (Claude Code)
 config: ~/.config/roommates/config.toml parses
 
-roommates  0.1.0, installed: ~/.claude/plugins/cache/roommates/roommates/0.1.0
+roommates  1.0.0, installed: ~/.claude/plugins/cache/roommates/roommates/1.0.0
   ok python: 3.12.3
   ok python3: /usr/bin/python3
   ok config: ~/.config/roommates/config.toml
@@ -120,7 +120,7 @@ to check the file against the checkout's plugins.
 ## link
 
 **The gotcha.** Claude Code installs a plugin into a versioned folder,
-`~/.claude/plugins/cache/roommates/roommates-memory/0.1.0/`, and the next update moves it to
+`~/.claude/plugins/cache/roommates/roommates-memory/1.0.0/`, and the next update moves it to
 `.../0.2.0/` and removes the old one. A systemd unit whose `ExecStart` points into the old folder
 starts failing with `status=203/EXEC` the day after the update, and so does any alias in your
 shell config. Inside a session the right folder's `bin/` is on PATH; outside a session nothing

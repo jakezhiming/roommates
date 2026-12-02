@@ -34,7 +34,7 @@ def test_aggregates_and_exit_0(env):
     r = env.run("doctor")
     assert r.returncode == 0, r.stdout + r.stderr
     out = r.stdout
-    assert out.splitlines()[0].startswith("roommates 0.1.0 on ")
+    assert out.splitlines()[0].startswith("roommates 1.0.0 on ")
     assert "Claude Code: 9.9.9 (Claude Code)" in out
     assert "config: ~/.config/roommates/config.toml missing (all defaults; roommates config init)" in out
     block = out.split("\nroommates-alpha  1.0.0, installed: ~/.claude/plugins/cache/roommates/roommates-alpha/1.0.0\n", 1)[1]

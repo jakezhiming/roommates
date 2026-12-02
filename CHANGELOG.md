@@ -7,6 +7,8 @@ flag is called out under **Changed**.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-03
+
 The first release: a marketplace of seven Claude Code plugins.
 
 ### `roommates` (core)
@@ -78,4 +80,5 @@ The first release: a marketplace of seven Claude Code plugins.
 - `scripts/record-demo/`, which records the README's GIF and screenshots in a container.
 - Benchmarks in `bench/` for every number in the docs.
 
-[Unreleased]: https://github.com/jakezhiming/roommates/commits/main
+[Unreleased]: https://github.com/jakezhiming/roommates/compare/v1.0.0...main
+[1.0.0]: https://github.com/jakezhiming/roommates/releases/tag/v1.0.0

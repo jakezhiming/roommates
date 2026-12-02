@@ -1,6 +1,6 @@
 {
   "name": "roommates-browser",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "One shared Playwright browser for many Claude Code sessions: a window per session, a view-only lock you can take over, narration and a visible action cursor.",
   "author": {
     "name": "Jake Zhi Ming",

@@ -1,6 +1,6 @@
 {
   "name": "roommates-dev",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Dev servers with port ownership, a throwaway Postgres per session, and one shared read-only Postgres MCP per database.",
   "author": {
     "name": "Jake Zhi Ming",

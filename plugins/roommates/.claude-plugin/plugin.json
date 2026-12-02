@@ -1,6 +1,6 @@
 {
   "name": "roommates",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Setup, config and doctor for the roommates plugins. Install this one first.",
   "author": {
     "name": "Jake Zhi Ming",

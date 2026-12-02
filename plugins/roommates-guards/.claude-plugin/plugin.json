@@ -1,6 +1,6 @@
 {
   "name": "roommates-guards",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Hooks that catch common multi-session mistakes: self-matching pgrep/pkill, read-only helpers on the expensive model, risky writes, and runaway context.",
   "author": {
     "name": "Jake Zhi Ming",
