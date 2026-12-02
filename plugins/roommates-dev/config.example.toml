@@ -1,0 +1,42 @@
+# roommates-dev: dev-server, test-pg, pg-mcp. Every key is optional; defaults shown.
+
+# [dev]
+# watch_ports = [3000, 5173, 8000, 8080]   # `dev-server ls` reports listeners here it didn't start
+# strip_env = ["CLAUDECODE", "CLAUDE_CODE_*", "CLAUDE_PID", "AI_AGENT"]   # removed from servers' env
+# stop_grace_seconds = 10                   # SIGTERM, then SIGKILL after this long
+
+# [dev.test_pg]
+# engine = "auto"                 # auto (docker, then podman) | docker | podman | a path
+# image = "postgres:17-alpine"    # or "pgvector/pgvector:pg17" for the vector extension
+# memory = "1g"                   # container memory cap; the tmpfs data counts against it
+# port_min = 55400                # ports handed out on 127.0.0.1
+# port_max = 55499
+# max_age_hours = 12              # `start` removes test-pg containers older than this
+# db = "test"                     # database `start` creates (a project's [test_pg] db wins)
+# ready_timeout_seconds = 60
+
+# [dev.pg_mcp]
+# python = ""                     # postgres-mcp's interpreter; default <uv tool dir>/postgres-mcp/bin/python
+
+# One shared Postgres MCP server per entry. The URL is read from ~/.config/roommates/secrets.env
+# (chmod 600) by the variable named in url_env, e.g. APP_DEV_DATABASE_URL=postgresql://...
+# [[dev.databases]]
+# name = "app-dev"
+# port = 18520                    # serves http://127.0.0.1:18520/mcp
+# url_env = "APP_DEV_DATABASE_URL"
+# access = "restricted"           # restricted: read-only, checked SQL | unrestricted: anything the role may do
+# pool_max = 10                   # connections shared by every session
+# statement_timeout_ms = 30000    # default 30000 when restricted, 0 (none) when unrestricted
+
+# Per project, in .roommates.toml at the repo root:
+#
+# [dev_server.web]
+# cmd = ["npm", "run", "dev"]     # or one string, run with sh -c
+# port = 3000
+# cwd = "apps/web"                # relative to the repo root
+# env = { NEXT_TELEMETRY_DISABLED = "1" }
+# env_files = [".env.local"]      # relative to cwd; missing files are skipped
+#
+# [test_pg]
+# migrate = "npm run db:migrate"  # run from the repo root with DATABASE_URL and PG* set
+# db = "app_test"
