@@ -123,6 +123,50 @@ def test_chrome_that_exits_or_never_answers(env, fake_chrome):
     assert r.returncode == 1 and "didn't answer" in r.stderr and "chrome.log" in r.stderr
 
 
+def test_no_display_says_headless_and_starts_nothing(env, fake_chrome):
+    no_display = {"DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    r = env.run("browser-up", "--wait", "1", env=no_display)
+    assert r.returncode == 1 and "no display" in r.stderr and "browser-up --headless" in r.stderr
+    assert started(fake_chrome) == []
+    r = env.run("browser-up", "--dry-run", env=no_display)
+    assert r.returncode == 0 and "warning: no display" in r.stderr
+    assert env.run("browser-up", "--headless", "--wait", "10", env=no_display).returncode == 0
+    assert "--headless=new" in started(fake_chrome)[0]["argv"]
+
+
+def test_no_display_check_is_linux_only(up, monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    s = settings()
+    for plat, ok in (("macos", True), ("wsl", True), ("linux", False)):
+        assert (up.display_problem(s, plat, headless=False) is None) == ok, plat
+    assert up.display_problem(settings(chrome_args=["--headless=new"]), "linux", headless=False) is None
+    assert up.display_problem(settings(wsl_use_linux_chrome=True), "wsl", headless=False) is not None
+
+
+def test_sandbox_failure_points_at_no_sandbox(env, fake_chrome):
+    r = env.run("browser-up", "--wait", "5", env={"FAKE_CHROME_MODE": "sandbox"})
+    assert r.returncode == 1 and "No usable sandbox" in r.stderr
+    assert 'chrome_args = ["--no-sandbox"]' in r.stderr
+
+
+def test_snap_chromium_is_skipped(env, tmp_path, monkeypatch, up):
+    bindir = tmp_path / "snapbin"
+    bindir.mkdir()
+    shim = bindir / "chromium-browser"
+    shim.write_text('#! /bin/sh\nexec /snap/bin/chromium "$@"\n')
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir))
+    assert up.is_snap(str(shim)) and up.find_chrome(settings(), "linux") is None
+    assert "only a snap Chromium found" in up.not_found_message()
+    real = bindir / "chromium"
+    real.write_bytes(b"\x7fELF fake binary")
+    real.chmod(0o755)
+    assert up.find_chrome(settings(), "linux") == str(real)
+    r = env.run("browser-up", "--wait", "1", env={"PATH": str(bindir)})
+    assert "snap Chromium" not in r.stderr
+
+
 def test_no_chrome_found(env, tmp_path):
     empty = tmp_path / "empty-bin"
     empty.mkdir()

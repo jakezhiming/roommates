@@ -97,6 +97,12 @@ def run_doctor(env, plugin=PLUGIN):
     return env.run(os.path.join(plugin, "doctor.py"))
 
 
+def test_doctor_warns_without_a_display(env):
+    r = env.run(os.path.join(PLUGIN, "doctor.py"), env={"DISPLAY": "", "WAYLAND_DISPLAY": ""})
+    assert "warn display: no display: use browser-up --headless" in r.stdout
+    assert "display:" not in run_doctor(env).stdout  # DISPLAY is set in the test env
+
+
 @pytest.mark.skipif(not NODE, reason="needs node on PATH")
 def test_doctor_lines_and_exit_code(env):
     env.config({"cdp_host": "127.0.0.1", "cdp_port": free_port(), "mcp_port": free_port(), "node": NODE})

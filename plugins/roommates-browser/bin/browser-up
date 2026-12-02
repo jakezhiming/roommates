@@ -16,6 +16,11 @@ Config ([browser] in ~/.config/roommates/config.toml): chrome, profile_dir, cdp_
 wsl_use_linux_chrome, chrome_args. Under WSL2 it starts Windows Chrome through powershell.exe
 with a Windows-side profile, unless wsl_use_linux_chrome = true.
 
+On Linux with no display (neither DISPLAY nor WAYLAND_DISPLAY set) it refuses to start a
+windowed Chrome and says to use --headless. It skips a snap-packaged Chromium (Ubuntu's
+chromium-browser), which can't use a profile in a hidden folder; set [browser] chrome to use one
+anyway.
+
 Examples:
   browser-up
   browser-up status
@@ -66,6 +71,21 @@ def win_to_wsl(path: str) -> str:
     return path
 
 
+def is_snap(path: str) -> bool:
+    """A snap-packaged browser, or a launcher script that hands over to one (Ubuntu's
+    /usr/bin/chromium-browser). Snap confinement keeps it out of hidden folders like the
+    default profile under ~/.local/share."""
+    real = os.path.realpath(path)
+    if real.startswith("/snap/") or os.path.basename(real) == "snap":
+        return True
+    try:
+        with open(real, "rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return False
+    return head.startswith(b"#!") and b"/snap/" in head
+
+
 def find_chrome(s: dict, plat: str) -> str | None:
     if s["chrome"]:
         return s["chrome"] if windows_side(s, plat) else rc.expand(s["chrome"])
@@ -81,9 +101,54 @@ def find_chrome(s: dict, plat: str) -> str | None:
         return None
     for name in LINUX_NAMES:
         found = shutil.which(name)
-        if found:
+        if found and not is_snap(found):
             return found
     return None
+
+
+def snap_chrome() -> str | None:
+    """The first snap Chromium on PATH, to name in the "not found" message."""
+    for name in LINUX_NAMES:
+        found = shutil.which(name)
+        if found and is_snap(found):
+            return found
+    return None
+
+
+def not_found_message() -> str:
+    snap = snap_chrome()
+    if snap:
+        return (
+            f"only a snap Chromium found ({snap}), which can't use a profile in a hidden folder; install Google Chrome "
+            "or a non-snap Chromium, or set [browser] chrome and a non-hidden [browser] profile_dir"
+        )
+    return "no Chrome or Chromium found; install one or set [browser] chrome"
+
+
+def display_problem(s: dict, plat: str, headless: bool) -> str | None:
+    """Why a windowed Linux Chrome can't start here, or None."""
+    if headless or windows_side(s, plat) or plat == "macos":
+        return None
+    if any(str(a).startswith("--headless") for a in s["chrome_args"]):
+        return None
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        return None
+    return (
+        "no display (DISPLAY and WAYLAND_DISPLAY are unset), so Chrome can't open a window: "
+        "run browser-up --headless (you won't see the windows), or start it from a desktop session"
+    )
+
+
+def exit_hint(log: str) -> str:
+    """A pointer for the two ways Chrome dies at once that its log names."""
+    low = log.lower()
+    if "sandbox" in low:
+        return (
+            '\nChrome couldn\'t start its sandbox (common in containers): add chrome_args = ["--no-sandbox"] under [browser] in the config.'
+        )
+    if "missing x server" in low or "cannot open display" in low:
+        return "\nChrome found no usable display: run browser-up --headless."
+    return ""
 
 
 def profile_dir(s: dict, plat: str) -> str:
@@ -203,7 +268,7 @@ def cmd_start(a, s: dict, plat: str) -> int:
     chrome = find_chrome(s, plat)
     if a.print_cmd:
         if not chrome:
-            rc.die("no Chrome or Chromium found; set [browser] chrome")
+            rc.die(not_found_message())
         print(shlex.join(start_command(s, plat, chrome, a.headless)))
         return 0
     ver = bl.cdp_version(s)
@@ -212,11 +277,16 @@ def cmd_start(a, s: dict, plat: str) -> int:
         check_flags(s, plat)
         return 0
     if not chrome:
-        rc.die("no Chrome or Chromium found; install one or set [browser] chrome")
+        rc.die(not_found_message())
     argv = start_command(s, plat, chrome, a.headless)
+    no_display = display_problem(s, plat, a.headless)
     if a.dry_run:
         print("would run: " + shlex.join(argv))
+        if no_display:
+            print(f"warning: {no_display}", file=sys.stderr)
         return 0
+    if no_display:
+        rc.die(no_display)
     if not windows_side(s, plat):
         os.makedirs(profile_dir(s, plat), exist_ok=True)
     log_path = os.path.join(rc.cache_dir("browser"), "chrome.log")
@@ -251,7 +321,8 @@ def cmd_start(a, s: dict, plat: str) -> int:
             return 0
         code = proc.poll()
         if code not in (None, 0) and not windows_side(s, plat):
-            rc.die(f"Chrome exited with code {code} before opening {bl.cdp_url(s)}; see {log_path}{log_tail()}")
+            tail = log_tail()
+            rc.die(f"Chrome exited with code {code} before opening {bl.cdp_url(s)}; see {log_path}{tail}{exit_hint(tail)}")
         time.sleep(0.25)
     hint = (
         " A Chrome already running with this profile but without the debugging port swallows the start: quit it and retry."

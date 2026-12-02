@@ -56,7 +56,11 @@ variable; `doctor` warns when they differ.
 ### Linux
 
 `browser-up` looks for `google-chrome`, `google-chrome-stable`, `chromium` and
-`chromium-browser` on `PATH`, or uses `[browser] chrome`. The profile lives in
+`chromium-browser` on `PATH`, skipping a snap-packaged Chromium (Ubuntu's `chromium-browser` is a
+launcher for one, and a snap can't use a profile in a hidden folder), or uses `[browser] chrome`.
+With no display (`DISPLAY` and `WAYLAND_DISPLAY` unset) it refuses to start a windowed Chrome and
+says to use `--headless`; when Chrome dies at once over its sandbox (some containers), the error
+points at `chrome_args = ["--no-sandbox"]`. The profile lives in
 `~/.local/share/roommates/chrome-profile`. Chrome 136 and later refuse `--remote-debugging-port`
 on your default profile, which is one more reason the profile is a dedicated one.
 

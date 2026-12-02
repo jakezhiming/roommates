@@ -18,6 +18,9 @@ def main() -> int:
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"pid": os.getpid(), "argv": sys.argv[1:]}) + "\n")
     mode = os.environ.get("FAKE_CHROME_MODE", "")
+    if mode == "sandbox":
+        sys.stderr.write("[1:1:FATAL:zygote_host_impl_linux.cc] No usable sandbox! You are probably running as root.\n")
+        sys.exit(1)
     if mode == "exit3":
         sys.stderr.write("fake chrome: simulated crash\n")
         return 3

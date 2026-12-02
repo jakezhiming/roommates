@@ -59,6 +59,7 @@ class Env:
             "ROOMMATES_BROWSER_CDP_HELPER": os.path.join(HERE, "fake_cdp.py"),
             "FAKE_CDP_STATE": str(tmp_path / "cdp.json"),
             "ROOMMATES_PLATFORM": "linux",
+            "DISPLAY": ":99",  # a desktop, as far as browser-up's display check knows
         }
         for k in ("ROOMMATES_DISABLE", "ROOMMATES_CONFIG", "CLAUDE_CONFIG_DIR", "ROOMMATES_BROWSER_MCP_PORT"):
             monkeypatch.delenv(k, raising=False)
