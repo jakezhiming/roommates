@@ -160,11 +160,13 @@ def tool_shell_command(cmd: str) -> str:
     return m.group(1).replace("'\"'\"'", "'")
 
 
-def agent_jobs(procs: dict, exclude: set | None = None) -> list:
+def agent_jobs(procs: dict, exclude: set | None = None, cwd_of: Callable[[int], str] | None = None) -> list:
     """One entry per outermost tool shell: {root, pids, rss, label, cwd}, biggest first.
     Members are the shell and its descendants in the shell's own session, minus protected
     processes (tmux, MCP servers...) and everything under them. `exclude` drops whole jobs
-    whose members include one of those pids (the caller's own shell)."""
+    whose members include one of those pids (the caller's own shell). `cwd_of` names a job's
+    working folder (default: /proc/<pid>/cwd on Linux, "?" elsewhere)."""
+    cwd_of = cwd_of or process_cwd
     kids = children_map(procs)
     exclude = exclude or set()
     jobs = []
@@ -191,13 +193,13 @@ def agent_jobs(procs: dict, exclude: set | None = None) -> list:
                 "pids": members,
                 "rss": sum(procs[m]["rss"] for m in members),
                 "label": tool_shell_command(p["cmd"])[:160],
-                "cwd": _cwd(pid),
+                "cwd": cwd_of(pid),
             }
         )
     return sorted(jobs, key=lambda j: -j["rss"])
 
 
-def _cwd(pid: int) -> str:
+def process_cwd(pid: int) -> str:
     try:
         return os.readlink(f"/proc/{pid}/cwd")
     except OSError:
@@ -415,6 +417,9 @@ class World:
 
     def now(self) -> float:
         return time.time()
+
+    def cwd(self, pid: int) -> str:
+        return process_cwd(pid)
 
     def kill(self, pid: int, sig: int) -> None:
         os.kill(pid, sig)

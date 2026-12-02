@@ -78,22 +78,30 @@ def _run(cmd: list) -> str:
         return ""
 
 
-def oom_events(since: float, now: float, run=_run) -> list:
+def _uptime() -> float | None:
+    try:
+        with open("/proc/uptime", encoding="utf-8") as fh:
+            return float(fh.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def oom_events(since: float, now: float, run=_run, platform: str | None = None, which=shutil.which, uptime=_uptime) -> list:
     """OOM kills logged after `since` (epoch seconds), best effort: journalctl when present,
-    else dmesg if this user may read it. macOS: none."""
-    if not sys.platform.startswith("linux"):
+    else dmesg if this user may read it. Linux only: elsewhere there is nothing to read, so
+    none. The platform, the command runner, `which` and the uptime reader are injectable."""
+    if not (platform or sys.platform).startswith("linux"):
         return []
-    if shutil.which("journalctl"):
+    if which("journalctl"):
         out = []
         base = ["journalctl", "--since", f"@{int(since)}", "-o", "cat", "--no-pager", "-q"]
         out += [ln.strip() for ln in run([*base, "-k"]).splitlines() if OOM_KERNEL.search(ln)]
         out += [ln.strip() for ln in run([*base, "-u", "earlyoom"]).splitlines() if OOM_EARLYOOM.search(ln)]
         return out
-    try:
-        with open("/proc/uptime", encoding="utf-8") as fh:
-            boot = now - float(fh.read().split()[0])
-    except (OSError, ValueError):
+    up = uptime()
+    if up is None:
         return []
+    boot = now - up
     out = []
     for ln in run(["dmesg"]).splitlines():
         m = re.match(r"\[\s*(\d+\.\d+)\]\s*(.*)", ln)
@@ -112,7 +120,7 @@ def _protected_pids(world: memcore.World, procs: dict) -> set:
 
 def kill_candidates(world: memcore.World, procs: dict, min_gb: float) -> list:
     protect = _protected_pids(world, procs)
-    return [j for j in memcore.agent_jobs(procs, exclude=protect) if j["rss"] >= min_gb * GB]
+    return [j for j in memcore.agent_jobs(procs, exclude=protect, cwd_of=world.cwd) if j["rss"] >= min_gb * GB]
 
 
 def check(world: Watch, dry_run: bool = False) -> list:
@@ -203,7 +211,7 @@ def status(world: Watch) -> list:
     ]
     for b, fam, n in memcore.families(procs, sessions)[:12]:
         out.append(f"{b / GB:7.1f} GB {n:4d}  {fam}")
-    jobs = memcore.agent_jobs(procs, exclude=set(memcore.ancestors(world.pid, procs)))[:5]
+    jobs = memcore.agent_jobs(procs, exclude=set(memcore.ancestors(world.pid, procs)), cwd_of=world.cwd)[:5]
     out += ["", "biggest agent jobs (Bash tool shells and what they started):"]
     if not jobs:
         out.append("   none")

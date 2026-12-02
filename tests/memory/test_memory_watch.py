@@ -68,18 +68,18 @@ def machine() -> dict:
 
 
 def test_agent_jobs_selection():
-    jobs = memcore.agent_jobs(machine(), exclude={SELF})
+    jobs = memcore.agent_jobs(machine(), exclude={SELF}, cwd_of=lambda pid: f"/work/{pid}")
     by_root = {j["root"]: j for j in jobs}
     assert set(by_root) == {600, 700, 800}  # not the job mem-watch runs in
     assert sorted(by_root[600]["pids"]) == [600, 601, 602]  # not the setsid dev server or its worker
     assert by_root[600]["rss"] == pytest.approx(3.01 * GB, rel=1e-3)
     assert by_root[800]["pids"] == [800]  # tmux and what runs inside it are never part of a job
-    assert jobs[0]["root"] == 600 and by_root[600]["label"] == "npx jest --maxWorkers=2"
+    assert jobs[0]["root"] == 600 and by_root[600]["label"] == "npx jest --maxWorkers=2" and by_root[600]["cwd"] == "/work/600"
 
 
 def test_nested_tool_shell_counts_once():
     t = {1: proc(0, "init"), 10: proc(1, "claude"), 11: proc(10, shell_cmd("a")), 12: proc(11, shell_cmd("b"), rss_gb=1)}
-    jobs = memcore.agent_jobs(t)
+    jobs = memcore.agent_jobs(t, cwd_of=lambda pid: "/work")
     assert [j["root"] for j in jobs] == [11] and jobs[0]["pids"] == [11, 12]
 
 
@@ -142,6 +142,9 @@ class FakeWorld(mw.Watch):
 
     def now(self):
         return self.clock.now()
+
+    def cwd(self, pid):
+        return f"/work/{pid}"
 
     def kill(self, pid, sig):
         if pid not in self.table:
@@ -294,7 +297,7 @@ def test_kill_biggest_agent_job_then_sigkill():
     lines = mw.check(w)
     assert {p for p, _ in w.killed} == {600, 601, 602} and {s for _, s in w.killed} == {signal.SIGTERM}
     assert w.killed[-1][0] == 600  # the shell last, after its children
-    assert any(ln.startswith("SIGTERM agent job 600") for ln in lines)
+    assert any(ln.startswith("SIGTERM agent job 600 (3.0 GB, 3 processes) in /work/600: npx jest") for ln in lines)
     assert w.notes[0][0] == "Memory critical: stopped an agent job"
     assert w.state["termed"] == {"root": 600, "start": "100"}
     w.killed.clear()
@@ -372,8 +375,7 @@ def test_oom_events_notify():
     assert w.notes[0][0] == "Memory: a process was OOM-killed"
 
 
-def test_oom_events_parsing(monkeypatch):
-    monkeypatch.setattr(mw.shutil, "which", lambda n: "/usr/bin/journalctl" if n == "journalctl" else None)
+def test_oom_events_parsing():
     calls = []
 
     def run(cmd):
@@ -382,24 +384,30 @@ def test_oom_events_parsing(monkeypatch):
             return "Out of memory: Killed process 1 (node)\nsome other line\n"
         return 'earlyoom 1.7\nsending SIGTERM when mem <= 5%\nsending SIGTERM to process 9 uid 1000 "jest"\n'
 
-    ev = mw.oom_events(NOW - 60, NOW, run=run)
+    which = lambda n: "/usr/bin/journalctl" if n == "journalctl" else None  # noqa: E731
+    ev = mw.oom_events(NOW - 60, NOW, run=run, platform="linux", which=which)
     assert ev == ["Out of memory: Killed process 1 (node)", 'sending SIGTERM to process 9 uid 1000 "jest"']
     assert calls[0][:3] == ["journalctl", "--since", f"@{int(NOW - 60)}"]
 
 
-def test_oom_events_dmesg_fallback(monkeypatch):
-    monkeypatch.setattr(mw.shutil, "which", lambda n: None)
-    with open("/proc/uptime") as fh:
-        up = float(fh.read().split()[0])
-    now = NOW
-    boot = now - up
+def test_oom_events_dmesg_fallback():
+    up = 5000.0  # seconds since boot; dmesg stamps lines with the same clock
     recent, old = up - 10, up - 1000
 
     def run(cmd):
+        assert cmd == ["dmesg"]
         return f"[{old:.6f}] Out of memory: Killed process 1 (a)\n[{recent:.6f}] Out of memory: Killed process 2 (b)\n"
 
-    assert mw.oom_events(now - 60, now, run=run) == ["Out of memory: Killed process 2 (b)"]
-    assert boot < now
+    kw = {"run": run, "platform": "linux", "which": lambda n: None}
+    assert mw.oom_events(NOW - 60, NOW, uptime=lambda: up, **kw) == ["Out of memory: Killed process 2 (b)"]
+    assert mw.oom_events(NOW - 60, NOW, uptime=lambda: None, **kw) == []  # no /proc/uptime: report nothing
+
+
+def test_oom_events_off_linux():
+    def run(cmd):
+        raise AssertionError("nothing to run off Linux")
+
+    assert mw.oom_events(NOW - 60, NOW, run=run, platform="darwin") == []
 
 
 def test_status_output():
