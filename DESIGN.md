@@ -2,8 +2,8 @@
 
 House rules for running many Claude Code sessions on one machine.
 
-This file is the plan the code was built from. It records the decisions, the reasons and the
-open risks. The README says what roommates is for; this says how it is put together.
+This file is the design record: what was decided, why, and the risks and how they were settled.
+The README says what roommates is for; this says how it is put together.
 
 ## The problem
 
@@ -32,7 +32,7 @@ browser or the CLIs someone might want on their own.
 |---|---|---|
 | `roommates` | `/roommates:setup` skill, `roommates` CLI (`doctor`, `config`, `link`, `services`), the shared library | no |
 | `roommates-browser` | shared Playwright MCP launcher (`browser-mcp`), Chrome launcher (`browser-up`), `browser-lock` CLI, in-page overlay (lock, pill, action cursor), the `browser` skill, a `SessionEnd` hook that frees the session's window | adds an MCP server and a `SessionEnd` hook |
-| `roommates-guards` | hooks: self-match guard, helper-model nudge, write guard, context nudge | hooks on every Bash/Agent call |
+| `roommates-guards` | hooks: self-match guard, helper-model nudge, write guard, context nudge | hooks on every Bash, Monitor and Agent call and every prompt |
 | `roommates-memory` | hook: heavy-command guard; CLIs: `mem-watch`, `stop-idle-sessions`; earlyoom template | hook on every Bash call; optional user timers |
 | `roommates-dev` | CLIs: `dev-server`, `test-pg`, `pg-mcp`; the shared Postgres MCP launcher; the `dev-servers` skill | no hooks |
 | `roommates-sessions` | CLIs: `session-digest`, `worktree-sweep`, `worktree-move`, `handoff-save`; skills: `handoff`, `pickup`, `to-worktree`, `to-checkout` | optional user timer |
@@ -57,14 +57,16 @@ tests/<plugin>/                     tests (kept out of the installed plugin)
 examples/demo-app/                  a small local web app used for demos, screenshots and e2e tests
 bench/                              scripts that produce every number quoted in the docs
 docs/modules/                       one page per module
+docs/guide/                         a first parallel run, start to finish
 scripts/                            repo tooling: check (everything CI runs), sync-common, check-links
+scripts/record-demo/                records the README's GIF and the screenshots, in a container
 ```
 
-As built: code shared by a plugin's CLIs and hooks lives in one folder per plugin rather than in
-`lib/`, which stays a pure copy of `common/`: `core/` (the `roommates` CLI), `browser/` (the CDP
+Code shared by a plugin's CLIs and hooks lives in one folder per plugin rather than in `lib/`,
+which stays a pure copy of `common/`: `core/` (the `roommates` CLI), `browser/` (the CDP
 client, init page and overlay), `mem/` (the memory model the hook and `mem-watch` share) and
 `mcp/` (the Postgres MCP launcher). The memory plugin also ships `system/` (the earlyoom
-template). There is no `docs/guide/` or demo recorder yet.
+template).
 
 ### Shared code
 
@@ -84,9 +86,8 @@ shims. Inside a session the plugin's own `bin/` is already on PATH.
 
 ### Services
 
-As built: a plugin describes each background job in `services/*.json`, and only the core plugin
-turns them into systemd user units (Linux, WSL) or launchd agents (macOS); no plugin installs its
-own.
+A plugin describes each background job in `services/*.json`, and only the core plugin turns them
+into systemd user units (Linux, WSL) or launchd agents (macOS); no plugin installs its own.
 
 ```json
 {"name": "roommates-pg-mcp", "description": "...", "command": ["pg-mcp", "serve", "{name}"],
@@ -177,7 +178,7 @@ description_max_chars = 450
 Per-project settings (a migration command for `test-pg`, dev-server defaults) go in
 `.roommates.toml` at the repo root, so they travel with the repo.
 
-As built: each plugin lists every key it reads, commented and with its default, in its own
+Each plugin lists every key it reads, commented and with its default, in its own
 `config.example.toml`; `roommates config init` stitches them into one file and
 `roommates config validate` checks a file against them. The block above is a sample, not the
 full list. `worktree_roots` defaults to empty rather than `~/code`, so the sweep never touches a
@@ -204,11 +205,11 @@ database, a memory booking) is recorded as a **lease**: a small file under
 `~/.local/state/roommates/<kind>/` naming the owner session, its pid and that pid's start time.
 A lease is live while that exact process (pid plus start time, so pid reuse cannot fool it) is
 running. Any command that takes a lease first sweeps dead ones, so a crashed session's window,
-server or database is cleaned up by the next session that needs one. A `SessionEnd` hook releases
-leases on a clean exit. Writes use a lock file plus write-to-temp-and-rename.
+server or database is cleaned up by the next session that needs one. Writes use a lock file plus
+write-to-temp-and-rename.
 
-As built: only the browser has a `SessionEnd` hook (`browser-session-end`, which closes the
-session's window); the other leases rely on the sweep. A dev server's lease belongs to the
+Only the browser has a `SessionEnd` hook (`browser-session-end`, which closes the session's
+window on a clean exit); the other leases rely on the sweep. A dev server's lease belongs to the
 server process rather than the session: if its runner is killed, the server stays up and stays
 listed, until someone stops it (`dev-server stop --cwd` before removing a worktree). Test
 databases are also removed after `max_age_hours`.
@@ -232,31 +233,31 @@ human watching**:
    session (CDP `Target.createTarget` with `newWindow`), titles its first tab with a marker, and
    records the lease. Dead sessions' windows are closed by the next `lock`, and by the
    `SessionEnd` hook.
-3. **A view-only lock with a pill.** The old Windows-only overlay is replaced by an in-page one,
-   so it works anywhere Chrome runs. The init script draws a thin frame and a draggable pill in a
+3. **A view-only lock with a pill.** The overlay is drawn inside the page rather than as a
+   desktop window on top, so it works anywhere Chrome runs. The init script draws a thin frame and a draggable pill in a
    closed shadow root. While the session holds the lock, the page ignores the human's mouse,
    wheel and keys; the pill's "Take control" hands the window to the human, "Hand back" returns
    it. The page learns its own window's state through a binding the init page exposes from the MCP
    process, which maps the page to its window and the window to a lease. The hard part is letting
-   Playwright's input through while blocking the human's, since both arrive as trusted events;
-   the builder settles it by experiment (see "Risks"). As built: option (b). The init page wraps
-   Playwright's input methods, and each wrapped call holds a short **pass** that lifts the shield
-   on that page for the call's length; without the wrapper the lock is drawn but blocks nothing.
+   Playwright's input through while blocking the human's, since both arrive as trusted events.
+   An experiment settled it (see "Risks"): the init page wraps Playwright's input methods, and
+   each wrapped call holds a short **pass** that lifts the shield on that page for the call's
+   length; without the wrapper the lock is drawn but blocks nothing.
 4. **Narration.** `browser-lock say "Checking the cart total"` shows the step under the session's
    title in its pill, so a human glancing at five windows sees what each is doing.
 5. **An action cursor** that shows where the agent clicks: an orange arrow that glides to each
-   point, a ring on each press, an outline on a field that gets filled. It tells the agent's
-   input from the human's by timing (a real mouse sends a stream of moves milliseconds apart;
-   automation sends one move and presses at the same point) and only draws while the window is
-   locked. It never delays an action. As built: it draws input inside a pass, which is the
-   agent's for sure; the timing heuristic is only the fallback when the wrapper isn't loaded.
+   point, a ring on each press, an outline on a field that gets filled. It draws only while the
+   window is locked, and only input inside a pass, which is the agent's for sure. When the
+   wrapper isn't loaded it falls back to timing (a real mouse sends a stream of moves
+   milliseconds apart; automation sends one move and presses at the same point). It never delays
+   an action.
 6. **Driving rules** in the `browser` skill: lock and select your own tab before anything else;
    never select another session's tab; wait for a condition, never a fixed sleep; short action
    timeouts in code; one Playwright driver per session.
 7. **A Chrome launcher** for Linux, macOS, and WSL2 (Windows Chrome, started through
    `powershell.exe`), with the flags that stop Chrome freezing covered or background windows.
 
-As built, the browser plugin needs Node 22 or newer: `browser-lock`'s CDP client uses Node's
+The browser plugin needs Node 22 or newer: `browser-lock`'s CDP client uses Node's
 built-in `WebSocket`, which Python's stdlib lacks and Node only ships from 22.
 
 ### Guards (`roommates-guards`)
@@ -267,7 +268,7 @@ built-in `WebSocket`, which Python's stdlib lacks and Node only ships from 22.
   whose description reads as read-only work, is denied once with a request to set the cheaper
   model; the same call resent unchanged within the window passes. Words, model and window come
   from config.
-- **write guard** (PreToolUse Bash): fail-closed wrapper plus user rules (regex → ask or deny).
+- **write guard** (PreToolUse Bash, Monitor): fail-closed wrapper plus user rules (regex → ask or deny).
   Ships with commented examples, no hardcoded hosts.
 - **context nudge** (UserPromptSubmit): past a context-size threshold, and every step after it,
   adds a reminder to offer a handoff when the new message starts a new phase.
@@ -283,7 +284,7 @@ built-in `WebSocket`, which Python's stdlib lacks and Node only ships from 22.
   lower one, and terminates the biggest agent-started job when RAM is nearly gone. Notifications
   through `notify-send`, `osascript` or a WSL toast.
 - **stop-idle-sessions**: stops idle Claude Code processes to give back memory; the chats stay
-  resumable. As built it is also an optional timer (every 30 minutes).
+  resumable. It is also an optional timer (every 30 minutes).
 - **earlyoom template** (Linux only, manual install, needs sudo): prefers killing build and test
   processes, avoids the session processes.
 - Thresholds scale with total RAM unless set.
@@ -382,22 +383,19 @@ What is new, in one line each: a shared visible browser with per-session windows
 narration; memory booking across sessions so they can't spend the same free RAM twice; leases that
 clean up after crashed sessions; and the budget check on what every session loads.
 
-## Risks and how they are settled
+## Risks and how they were settled
 
-1. **Blocking human input without blocking Playwright.** Both are trusted events. Options, to be
-   settled by a measured experiment before the overlay is built: (a) CDP
-   `Input.setIgnoreInputEvents` on the window's targets, if CDP-dispatched input still lands and
-   the pill can still be reached; (b) a page-level shield that is lifted for the duration of each
-   Playwright action, by wrapping Playwright's action methods in the init page; (c) timing-based
-   filtering like the cursor's. The decision and its evidence go in `docs/modules/browser.md`.
-   First probe (Playwright 1.65, Chromium headless): with `Input.setIgnoreInputEvents` on, a
-   Playwright `click` reports success but never reaches the page, and `press` is dropped too
-   (only `fill`, which inserts text, got through). So (a) blocks the agent as well; it is out.
-   The overlay goes with (b), with (c) as the fallback when the wrapper is not loaded.
-   As built: (c) turned out to be a fallback for the cursor only. Playwright checks the hit
-   target with `elementsFromPoint` before it sends any event, so timing can't lower the shield in
-   time; without the wrapper the lock is visual only rather than blocking the agent. The evidence
-   is in `docs/modules/browser.md`.
+1. **Blocking human input without blocking Playwright.** Both are trusted events. There were
+   three options, and an experiment chose between them before the overlay was built: (a) CDP
+   `Input.setIgnoreInputEvents` on the window's targets; (b) a page-level shield lifted for the
+   length of each Playwright action, by wrapping Playwright's action methods in the init page;
+   (c) timing-based filtering like the cursor's. The first probe (Playwright 1.65, headless
+   Chromium) ruled out (a): with `Input.setIgnoreInputEvents` on, a Playwright `click` reports
+   success but never reaches the page, and `press` is dropped too (only `fill`, which inserts
+   text, got through), so it blocks the agent as well as the human. The overlay uses (b). (c)
+   works only for the cursor: Playwright checks the hit target with `elementsFromPoint` before it
+   sends any event, so timing can't lower the shield in time, and without the wrapper the lock is
+   visual only rather than blocking the agent. The evidence is in `docs/modules/browser.md`.
 2. **Plugin `bin/` on PATH** is documented for the Bash tool while a plugin is enabled, but
    `${CLAUDE_PLUGIN_ROOT}` is not exported there and it changes on every update. `doctor` checks
    PATH and `link` is the fallback for anything outside a session (services, your own terminal).
@@ -414,4 +412,4 @@ clean up after crashed sessions; and the budget check on what every session load
 - launchd labels are `dev.roommates.<service without its roommates- prefix>`, so a label never
   says roommates twice.
 - The Postgres MCP service sets no OOM priority: systemd already runs user units at a higher
-  OOM score adjustment than the one the draft asked for, and launchd has no equivalent.
+  OOM score adjustment than the one it would have set, and launchd has no equivalent.
