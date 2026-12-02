@@ -49,7 +49,7 @@ WSLg. Neither path has been tested beyond my own machine.
 
 ## Services won't install in WSL
 
-`roommates services install` says systemd isn't running. Older WSL setups start without it. In
+`roommates services install mem-watch` (or any service) says systemd isn't running. Older WSL setups start without it. In
 the distro:
 
 ```ini

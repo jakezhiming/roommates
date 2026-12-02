@@ -107,15 +107,22 @@ config: ~/.config/roommates/config.toml parses
 
 roommates-memory  0.1.0, installed: ~/.claude/plugins/cache/roommates/roommates-memory/0.1.0
   ok python: 3.12.3
+  ok memory source: /proc/meminfo
+  ok config: [memory] valid
   ok thresholds: 19.5 GB RAM: heavy commands leave 2.9 GB, warn < 3.9, stop idle sessions < 2.3, stop an agent job < 1.2 GB RAM
   ok hook: heavy-cmd-guard on
 
 roommates-sessions  0.1.0, installed: ~/.claude/plugins/cache/roommates/roommates-sessions/0.1.0
   ok git: 2.43
+  ok config: [sessions] is valid
   warn worktree-roots: empty, so worktree-sweep does nothing; set [sessions] worktree_roots = ["~/code"]
 ...
-31 ok, 1 warn, 0 fail
+42 ok, 5 warn, 0 fail
 ```
+
+(Trimmed from a run with every plugin installed and nothing set up yet. The five warnings were
+all setup still to do: `~/.local/bin` not on PATH, Chrome not started, the shared browser server
+not installed, no worktree roots, no session transcripts yet.)
 
 - `ok` is fine. `warn` means something optional is missing or looks off; the line says what and
   usually how to fix it. `fail` means a plugin won't work until you fix it, and the command
