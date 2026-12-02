@@ -182,14 +182,7 @@ def pick_port(s: dict, used: set) -> int:
 
 def project_root(start: str) -> str:
     """The directory holding .roommates.toml, else the git top level, else `start`."""
-    d = os.path.abspath(start)
-    while True:
-        if os.path.isfile(os.path.join(d, ".roommates.toml")) or os.path.exists(os.path.join(d, ".git")):
-            return d
-        parent = os.path.dirname(d)
-        if parent == d:
-            return os.path.abspath(start)
-        d = parent
+    return rc.project_root(start) or rc.git_root(start) or os.path.abspath(start)
 
 
 def reap(eng: Engine, s: dict, leases: rc.Leases, keep: str) -> None:

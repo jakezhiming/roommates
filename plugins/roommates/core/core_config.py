@@ -190,7 +190,7 @@ def stitch(plugins: list) -> tuple:
     text = "\n".join(out)
     text = re.sub(r"\n{3,}", "\n\n", text)
     rc.parse_toml(text)  # raises TomlError: never write a file that doesn't parse
-    rc._MiniToml(text).parse()
+    rc.parse_toml_subset(text)
     return text, notes
 
 
@@ -268,7 +268,7 @@ def _type_ok(v, default) -> bool:
 def validate_text(text: str, sch: Schema) -> tuple:
     """(errors, warnings, parsed or None)."""
     try:
-        cfg = rc._MiniToml(text).parse()
+        cfg = rc.parse_toml_subset(text)
     except rc.TomlError as e:
         try:
             rc.parse_toml(text)
