@@ -98,6 +98,15 @@ def test_missing_doctor_and_odd_output(env):
     assert "  warn doctor: doctor.py printed no checks" in r.stdout
 
 
+def test_doctors_run_in_the_callers_directory(env, tmp_path, monkeypatch):
+    path = plugin(env, "roommates-alpha", 'import os\nprint("ok cwd: " + os.getcwd())\n')
+    project = tmp_path / "my-project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    r = core_doctor.run_doctor(cp.Plugin("roommates-alpha", path), timeout=10)
+    assert r["checks"] == [{"level": "ok", "check": "cwd", "detail": str(project)}]
+
+
 def test_json(env):
     plugin(env, "roommates-alpha", FAIL)
     r = env.run("doctor", "--json")

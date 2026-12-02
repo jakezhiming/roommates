@@ -44,7 +44,8 @@ linked.
 
 **What it does.** `roommates doctor` runs each installed plugin's `doctor.py` (in parallel, 10 s
 each, `--timeout` to change it) and prints its `ok` / `warn` / `fail` lines under the plugin's
-name. A `doctor.py` that hangs is stopped with everything it started, and counts as a `fail`.
+name. Each `doctor.py` runs in the directory you ran `roommates doctor` from, so checks about a
+project (prompt-lint's budget) measure that project. A `doctor.py` that hangs is stopped with everything it started, and counts as a `fail`.
 Then the checks only the core can make:
 
 - **config**: the file parses, and every key in it is one some installed plugin reads. A key
