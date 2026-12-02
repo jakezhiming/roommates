@@ -510,6 +510,7 @@ def book(env: Env, heavy: dict, command: str, available_gb: float, cfg: dict, se
 # The decision
 # ---------------------------------------------------------------------------------------------
 
+
 def _flag(cfg: dict, key: str) -> bool:
     v = rc.get(cfg, "memory." + key, True)
     return v is not False
