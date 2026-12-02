@@ -16,7 +16,7 @@ the first thing to run out. This plugin keeps them from doing that:
 
 ```
 /plugin install roommates-memory@roommates
-roommates services install          # optional: the mem-watch and stop-idle-sessions timers
+roommates services install mem-watch stop-idle-sessions   # optional: the two timers
 python3 <plugin dir>/doctor.py      # or `roommates doctor`
 ```
 

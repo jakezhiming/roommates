@@ -35,7 +35,7 @@ Install the plugin from the roommates marketplace (see the README), then:
 ```bash
 browser-up                 # start the dedicated Chrome
 browser-mcp --install      # install the pinned @playwright/mcp (once)
-roommates services install # run browser-mcp as a user service (or run `browser-mcp` in a terminal)
+roommates services install browser-mcp  # run it as a user service (or run `browser-mcp` in a terminal)
 roommates doctor           # runs this plugin's doctor.py among the others
 ```
 
