@@ -17,7 +17,7 @@ sys.path.insert(0, os.path.join(HERE, "lib"))
 import roommates_common as rc  # noqa: E402
 
 TIMER = "roommates-worktree-sweep"  # the systemd unit name
-LAUNCHD_LABEL = "dev.roommates.worktree-sweep"  # the launchd label `roommates services install` gives it
+LAUNCHD_LABEL = "dev.roommates.worktree-sweep"  # the label the core plugin gives its launchd agent
 MIN_GIT = (2, 17)  # `git worktree remove`
 
 
