@@ -20,6 +20,19 @@ export const PYTHON = process.env.ROOMMATES_TEST_PYTHON || 'python3';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// The isolated world init-page.js runs the overlay in (page scripts can't reach it; tests can).
+export const WORLD = 'roommates-overlay';
+
+// Evaluate in the overlay's world of a CDP session's top frame. Page.createIsolatedWorld returns
+// the world init-page.js made (one per name), or an empty one if the overlay isn't there yet.
+async function evaluateInWorld(send, expression) {
+  const { frameTree } = await send('Page.getFrameTree');
+  const { executionContextId } = await send('Page.createIsolatedWorld', { frameId: frameTree.frame.id, worldName: WORLD });
+  const r = await send('Runtime.evaluate', { expression, contextId: executionContextId, returnByValue: true, awaitPromise: true });
+  if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || r.exceptionDetails.text);
+  return r.result.value;
+}
+
 // Playwright's Chromium (never the user's own Chrome or profiles).
 export function findChromium() {
   if (process.env.ROOMMATES_TEST_CHROME) return process.env.ROOMMATES_TEST_CHROME;
@@ -215,6 +228,8 @@ export async function rawPage(cdpUrl, targetId) {
       const r = await s('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
       return r.result.value;
     },
+    // In the overlay's world, where window.__roommates lives.
+    overlay: (expression) => evaluateInWorld(s, expression),
     close: () => ws.close(),
   };
 }
@@ -292,7 +307,17 @@ export async function mcpClient(url, name) {
   };
 }
 
-export const overlayInfo = (page) => page.evaluate(() => window.__roommates?.info() ?? null);
+// Evaluate in the overlay's world of a Playwright page (a throwaway CDP session per call).
+export async function overlayEval(page, expression) {
+  const s = await page.context().newCDPSession(page);
+  try {
+    return await evaluateInWorld((method, params) => s.send(method, params), expression);
+  } finally {
+    await s.detach().catch(() => {});
+  }
+}
+
+export const overlayInfo = (page) => overlayEval(page, 'window.__roommates?.info() ?? null');
 
 export async function center(page, selector) {
   const b = await page.locator(selector).boundingBox();

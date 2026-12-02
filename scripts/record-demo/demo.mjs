@@ -131,7 +131,7 @@ async function humanClick(page) {
   await xdo('click', 1);
 }
 const centre = (r) => [r.x + r.width / 2, r.y + r.height / 2];
-const overlay = (page) => page.evaluate('window.__roommates.info()');
+const overlay = (page) => page.overlay('window.__roommates.info()'); // the overlay's isolated world
 
 // ---------------------------------------------------------------------------------------------
 // The demo

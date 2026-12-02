@@ -22,8 +22,8 @@ sessions share one visible browser with a person watching it.
 | `browser-up` | Starts the dedicated Chrome (own profile, CDP port, rendering flags), or checks it. |
 | `browser-mcp` | Installs the pinned `@playwright/mcp` and runs the one shared HTTP server. |
 | `browser-lock` | The agent's side: `lock`, `unlock`, `say`, `stop`, `status`, `leases`, `window`. |
-| `browser/overlay.js` | Runs in every page (the MCP's `--init-script`): frame, pill, shield, cursor. |
-| `browser/init-page.js` | Runs in the MCP process (`--init-page`): tells pages their state, lets the agent's input through. |
+| `browser/overlay.js` | Runs in every page, in an isolated world page scripts can't reach: frame, pill, shield, cursor. |
+| `browser/init-page.js` | Runs in the MCP process (`--init-page`): loads the overlay, tells pages their state, lets the agent's input through. |
 | `browser/cdp.mjs` | The small CDP client `browser-lock` uses to open and close windows. |
 | SessionEnd hook | Frees the window when a session ends. |
 | `browser` skill | The driving rules, in short. |
@@ -206,13 +206,23 @@ no-hole comparison, the tests in `tests/browser/` repeat each of these with the 
 - **The browser's own UI.** Tabs, the address bar and DevTools work as usual.
 - **The top layer.** A native modal `<dialog>`, a popover or fullscreen element sits above any
   z-index, so it covers the pill and isn't shielded.
-- **Pages that were open before the MCP attached.** The init script only runs on new documents,
-  so the init page injects the overlay into those. Their own window listeners, registered before
-  ours, see input first; the shield element still blocks clicks.
+- **Pages that were open before the MCP attached.** The overlay goes into each new document
+  before its scripts run; a document already loaded gets it late. Its own window listeners,
+  registered before ours, see input first; the shield element still blocks clicks.
 - **CSS `:hover` from your own mouse.** Chrome tracks one mouse position. Moving your mouse over
   a locked window moves hover to the shield, which can close a hover-only menu the agent opened.
-- **It isn't security.** Page JavaScript can call the overlay's API and unlock itself. The lock
-  is there to stop accidents, not a hostile page.
+- **A hostile page, only in part.** The overlay, its API and its binding to the MCP process run
+  in an isolated world (CDP `Page.addScriptToEvaluateOnNewDocument` with a `worldName`), which
+  shares the DOM with the page but none of its JavaScript. So page script can't read the
+  session's title or step, unlock the window or press **Take control** (the pill only counts
+  trusted input). Nor can it grow the pill-position file: the MCP process takes the origin from
+  the page's URL, accepts only positions between 0 and 1 in a message under 1 KB, keeps the 200
+  most recently moved origins, and writes the file at most every half second. What a page can
+  still do: remove or cover the overlay's element (it comes back within 2 s, and the window
+  listeners that block input don't depend on it), see that a `roommates-overlay` element
+  exists and so tell it's being driven, open a top-layer element over the pill, and anything
+  else a page can do to its own window. The lock stops accidents; it isn't a sandbox for
+  sites you don't trust.
 
 ### The pill and narration
 
@@ -240,7 +250,7 @@ is locked, and only for input inside a pass, which is the agent's for sure; with
 tells the agent's input from yours by timing, as above. Keyboard-only actions draw nothing (the
 pill's step covers those). It's skipped in iframes.
 
-**Off**: `[browser] action_cursor = false`, or `window.__roommatesCursor = false` in one page.
+**Off**: `[browser] action_cursor = false`, or `<html data-roommates-cursor="off">` in one page.
 
 ### Screenshots stay clean
 

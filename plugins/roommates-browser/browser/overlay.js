@@ -1,5 +1,6 @@
-// roommates-browser overlay. Loaded into every page by the shared Playwright MCP (--init-script)
-// and injected by init-page.js into pages that were already open when the MCP attached.
+// roommates-browser overlay. init-page.js loads it into every document of every page the shared
+// Playwright MCP sees, in an isolated world named "roommates-overlay": it shares the DOM with the
+// page but not its JavaScript, so page scripts can't see `__roommates` or the binding.
 //
 // It draws nothing and blocks nothing until the MCP process (init-page.js) tells it that this
 // page's window is leased by a Claude Code session (`browser-lock lock`):
@@ -15,12 +16,12 @@
 //
 // One closed shadow root under <html>, aria-hidden, created on first use after load, so it stays
 // out of accessibility snapshots and hydration. The cursor is off for one page with
-// window.__roommatesCursor = false. Top frame only.
+// <html data-roommates-cursor="off">. Top frame only.
 (() => {
   'use strict';
   if (window.top !== window) return;
   const API = '__roommates';
-  if (Object.prototype.hasOwnProperty.call(window, API)) return; // another MCP connection's copy
+  if (Object.prototype.hasOwnProperty.call(window, API)) return; // already here (another connection's copy)
   const BINDING = '__roommatesBrowser';
   const HEARTBEAT_STALE_MS = 6000;
   const ORANGE = '217, 119, 87';
@@ -256,7 +257,7 @@
     }
   }
   function savePos() {
-    send({ op: 'pos', origin: location.origin, fx: pos.fx, fy: pos.fy });
+    send({ op: 'pos', fx: pos.fx, fy: pos.fy }); // the MCP process knows the page's origin
   }
   function toggle() {
     const want = isLocked() ? 'unlocked' : 'locked';
@@ -273,7 +274,7 @@
   let lastMove = { t: -1e9, x: -1, y: -1, gap: Infinity };
   let lastReal = -1e9;
   let settleTimer;
-  const cursorOn = () => st.cursor !== false && window.__roommatesCursor !== false && isLocked();
+  const cursorOn = () => st.cursor !== false && document.documentElement?.dataset.roommatesCursor !== 'off' && isLocked();
   function point(x, y) {
     if (!ensure()) return;
     stats.cursorDraws++;
@@ -352,7 +353,7 @@
   addEventListener('focusin', (e) => { if (e.isTrusted || holding('pass')) cursor(e); }, { capture: true, passive: true });
 
   // ------------------------------------------------------------------------------------------
-  // The API the MCP process calls (Runtime.evaluate into the main world)
+  // The API the MCP process calls (Runtime.evaluate into this isolated world)
   // ------------------------------------------------------------------------------------------
   const api = Object.freeze({
     // State from init-page.js: {state, title, say, wrapped, cursor, pos, holder?, pass?}

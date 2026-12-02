@@ -1,9 +1,13 @@
 'use strict';
 // roommates-browser init page. The shared Playwright MCP loads it with --init-page and calls
 // `default({ page })` once for every page each client connection sees. It runs in the MCP's Node
-// process and does four things:
+// process and does five things:
 //
-// 1. Tells each page's overlay (overlay.js) its window's lease state. Page -> window comes from
+// 0. Puts the overlay (overlay.js) into every document of the page, in an isolated world of its
+//    own (CDP Page.addScriptToEvaluateOnNewDocument with a worldName). The page's own scripts
+//    share the DOM with it but none of its JavaScript: they can't see or call the overlay's API
+//    or the binding, so they can't read the session's title, unlock themselves or press the pill.
+// 1. Tells each page's overlay its window's lease state. Page -> window comes from
 //    CDP Browser.getWindowForTarget; window -> lease from the lease files browser-lock writes.
 //    It polls the lease directory (every POLL_MS) and pushes changes, plus a heartbeat so a page
 //    whose MCP went away stops blocking input.
@@ -25,6 +29,11 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 
 const BINDING = '__roommatesBrowser';
+const WORLD = 'roommates-overlay'; // the isolated world the overlay and the binding live in
+const MAX_BINDING_PAYLOAD = 1000;
+const PILL_MAX = 200; // origins remembered; the least recently moved are dropped
+const PILL_WRITE_MS = 500;
+const PILL_FILE_MAX_BYTES = 1 << 20; // a bigger file (written by an older version) is ignored
 const POLL_MS = 250;
 const HEARTBEAT_MS = 2000;
 const WINDOW_TTL_MS = 2000;
@@ -115,30 +124,65 @@ function pollLeases() {
   }
 }
 
+// Pill positions per origin, {origin: {fx, fy}}, in insertion order: the last moved is last.
 let pillPositions = {};
 let pillSig = '';
+let pillTimer = null;
+const ORIGIN_RE = /^https?:\/\/[^\s/]{1,253}$/;
+const fraction = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+
+function trimPill(table) {
+  const out = {};
+  for (const [origin, p] of Object.entries(table && typeof table === 'object' ? table : {})) {
+    if (ORIGIN_RE.test(origin) && p && fraction(p.fx) && fraction(p.fy)) out[origin] = { fx: p.fx, fy: p.fy };
+  }
+  const keys = Object.keys(out);
+  for (const k of keys.slice(0, Math.max(0, keys.length - PILL_MAX))) delete out[k];
+  return out;
+}
+
 function readPill() {
+  if (pillTimer) return; // our own change is waiting to be written: don't read over it
   try {
     const s = fs.statSync(PILL_FILE);
     const sig = `${s.mtimeMs}:${s.size}`;
     if (sig !== pillSig) {
-      pillPositions = JSON.parse(fs.readFileSync(PILL_FILE, 'utf8')) || {};
       pillSig = sig;
+      pillPositions = s.size > PILL_FILE_MAX_BYTES ? {} : trimPill(JSON.parse(fs.readFileSync(PILL_FILE, 'utf8')));
     }
   } catch {}
 }
 
-function savePill(origin, fx, fy) {
-  if (typeof origin !== 'string' || !origin || origin === 'null') return;
-  readPill();
-  pillPositions[origin] = { fx: Math.min(1, Math.max(0, +fx || 0)), fy: Math.min(1, Math.max(0, +fy || 0)) };
+async function writePill() {
+  pillTimer = null;
   const tmp = `${PILL_FILE}.${process.pid}.tmp`;
   try {
-    fs.mkdirSync(path.dirname(PILL_FILE), { recursive: true });
-    fs.writeFileSync(tmp, JSON.stringify(pillPositions));
-    fs.renameSync(tmp, PILL_FILE);
+    await fs.promises.mkdir(path.dirname(PILL_FILE), { recursive: true });
+    await fs.promises.writeFile(tmp, JSON.stringify(pillPositions));
+    await fs.promises.rename(tmp, PILL_FILE);
   } catch (e) {
     debug('pill position not saved:', e.message);
+  }
+}
+
+// Remember where the human dragged the pill on this origin. The origin comes from the page's URL
+// in this process, never from the message; the table is capped and written at most every
+// PILL_WRITE_MS, off the event loop, so no page can grow the file or stall the shared server.
+function savePill(origin, fx, fy) {
+  if (typeof origin !== 'string' || !ORIGIN_RE.test(origin) || !fraction(fx) || !fraction(fy)) return false;
+  readPill();
+  delete pillPositions[origin];
+  pillPositions[origin] = { fx, fy };
+  pillPositions = trimPill(pillPositions);
+  if (!pillTimer) pillTimer = setTimeout(writePill, PILL_WRITE_MS);
+  return true;
+}
+
+function originOf(page) {
+  try {
+    return new URL(page.url()).origin;
+  } catch {
+    return '';
   }
 }
 
@@ -199,9 +243,14 @@ class PageState {
     this.renew = { pass: null, hide: null };
     this.sent = { pass: false, hide: false };
     this.closed = false;
+    this.frameId = null;
+    this.contextId = null; // the overlay world's context in the current document
     this.ready = this.setup().catch((e) => debug('setup failed:', e.message));
+    this.ready.then(() => this.refreshWindow(true)).then(() => this.push(true), () => {});
   }
 
+  // Attach, and register the overlay and the binding in the overlay's world. initPage waits for
+  // this, so the overlay is in place before the agent's first navigation in a new tab.
   async setup() {
     const s = await this.page.context().newCDPSession(this.page);
     if (this.closed) return s.detach().catch(() => {});
@@ -209,11 +258,34 @@ class PageState {
     s.on('Runtime.bindingCalled', (e) => {
       if (e.name === BINDING) this.onBinding(e.payload);
     });
+    s.on('Runtime.executionContextCreated', ({ context: c }) => {
+      if (c.name === WORLD && c.auxData && c.auxData.frameId === this.frameId) this.contextId = c.id;
+    });
+    s.on('Runtime.executionContextDestroyed', (e) => {
+      if (e.executionContextId === this.contextId) this.contextId = null;
+    });
+    s.on('Runtime.executionContextsCleared', () => {
+      this.contextId = null;
+    });
     // Runtime.enable keeps the binding across navigations (without it, it's gone after the first).
     await s.send('Runtime.enable');
-    await s.send('Runtime.addBinding', { name: BINDING });
-    await this.refreshWindow(true);
-    await this.push(true);
+    // Scripts added with Page.addScriptToEvaluateOnNewDocument run at document start only while
+    // the Page domain is enabled on this session.
+    await s.send('Page.enable');
+    this.frameId = (await s.send('Page.getFrameTree')).frameTree.frame.id;
+    await s.send('Runtime.addBinding', { name: BINDING, executionContextName: WORLD });
+    if (overlaySource === null) overlaySource = fs.readFileSync(OVERLAY_PATH, 'utf8');
+    await s.send('Page.addScriptToEvaluateOnNewDocument', { source: overlaySource, worldName: WORLD, runImmediately: true });
+  }
+
+  // The overlay world's context in the top frame's current document (made if it's not there yet;
+  // every connection's session gets the same world for the same name).
+  async world() {
+    if (this.contextId == null && this.session && this.frameId) {
+      const r = await withTimeout(this.session.send('Page.createIsolatedWorld', { frameId: this.frameId, worldName: WORLD }), EVAL_TIMEOUT_MS);
+      if (r) this.contextId = r.executionContextId;
+    }
+    return this.contextId;
   }
 
   forget() {
@@ -240,10 +312,7 @@ class PageState {
     this.lease = d;
     this.state = d ? (d.state === 'unlocked' ? 'unlocked' : 'locked') : 'off';
     if (!d) return { state: 'off' };
-    let origin = '';
-    try {
-      origin = new URL(this.page.url()).origin;
-    } catch {}
+    const origin = originOf(this.page);
     return {
       state: this.state,
       title: d.title || d.key || '',
@@ -254,10 +323,18 @@ class PageState {
     };
   }
 
+  // Run an expression in the overlay's world (never the page's).
   async evaluate(expression) {
     if (!this.session) return undefined;
-    const r = await withTimeout(this.session.send('Runtime.evaluate', { expression, returnByValue: true }), EVAL_TIMEOUT_MS);
-    return r?.result?.value;
+    const contextId = await this.world().catch(() => null);
+    if (contextId == null) return undefined;
+    try {
+      const r = await withTimeout(this.session.send('Runtime.evaluate', { expression, contextId, returnByValue: true }), EVAL_TIMEOUT_MS);
+      return r?.result?.value;
+    } catch (e) {
+      if (this.contextId === contextId) this.contextId = null; // navigated away: find it again next time
+      throw e;
+    }
   }
 
   // Send the state to the page if it changed, or as a heartbeat. Injects the overlay into a
@@ -289,20 +366,24 @@ class PageState {
     }
   }
 
+  // Messages from the overlay's pill. Only the overlay's world has the binding, but check the
+  // message anyway: it's small, and its fields are what they should be.
   onBinding(payload) {
+    if (typeof payload !== 'string' || payload.length > MAX_BINDING_PAYLOAD) return;
     let msg;
     try {
       msg = JSON.parse(payload);
     } catch {
       return;
     }
+    if (!msg || typeof msg !== 'object') return;
     if (msg.op === 'hello') {
       this.pushed = '';
       this.push(true);
     } else if (msg.op === 'set' && (msg.state === 'locked' || msg.state === 'unlocked')) {
       setLeaseState(this.lease || leaseFor(this), msg.state);
     } else if (msg.op === 'pos') {
-      savePill(msg.origin, msg.fx, msg.fy);
+      savePill(originOf(this.page), msg.fx, msg.fy);
     }
   }
 
@@ -476,7 +557,7 @@ async function initPage({ page }) {
       context.setDefaultNavigationTimeout(NAV_TIMEOUT);
     }
     installWrappers(page);
-    if (pages.has(page)) return;
+    if (pages.has(page)) return void (await withTimeout(pages.get(page).ready, 2 * EVAL_TIMEOUT_MS)); // like the MCP: wait for it
     pollLeases();
     readPill();
     refreshBrowserId();
@@ -494,9 +575,20 @@ async function initPage({ page }) {
     startLoop();
     // Don't hold up the MCP's tab setup on a busy page: the rest happens in the background.
     wrapElementHandle(page);
+    // But do wait (briefly) for the overlay to be registered: the MCP navigates a tab only after
+    // this returns, so the overlay's listeners go in before the page's own.
+    await withTimeout(ps.ready, 2 * EVAL_TIMEOUT_MS);
   } catch (e) {
     debug('init failed:', e.message);
   }
 }
 
-module.exports = { default: initPage, _test: { pages, pollLeases, leaseFor, INPUT, get wrapped() { return wrapped; }, get wrappedCount() { return wrappedCount; } } };
+module.exports = {
+  default: initPage,
+  _test: {
+    pages, pollLeases, leaseFor, INPUT, PageState, savePill, readPill, WORLD, PILL_MAX,
+    get pillPositions() { return pillPositions; },
+    get wrapped() { return wrapped; },
+    get wrappedCount() { return wrappedCount; },
+  },
+};

@@ -1,14 +1,14 @@
 // Memory of N per-session stdio Playwright MCP servers vs one shared HTTP server, N = 1, 3, 5.
 //
 // Both setups attach to the same headless Chromium over CDP with the same flags (devtools caps,
-// roommates' init script and init page). Each client initializes and calls browser_tabs list, so
+// roommates' init page, which loads the overlay). Each client initializes and calls browser_tabs list, so
 // every server has really connected to the browser. Then, after a 2 s settle, it sums the resident
 // memory (RSS) of the MCP server processes; Chromium is shared by both setups and not counted.
 //
 //   (cd tests/browser && npm install) && node bench/browser/mcp-memory.mjs
 import { spawn, execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-import { HERE, findChromium, freePort, launchChromium, mcpClient, sleep, tempEnv, OVERLAY, INIT_PAGE } from '../../tests/browser/helpers.mjs';
+import { HERE, findChromium, freePort, launchChromium, mcpClient, sleep, tempEnv, INIT_PAGE } from '../../tests/browser/helpers.mjs';
 
 const CLI = join(HERE, 'node_modules', '@playwright', 'mcp', 'cli.js');
 const SIZES = [1, 3, 5];
@@ -20,7 +20,7 @@ function rssKb(pid) {
 
 let outputDir; // set to a temp dir below, so the servers' page dumps don't land in the repo
 function serverArgs(cdpUrl) {
-  return [CLI, '--cdp-endpoint', cdpUrl, '--caps', 'devtools', '--init-script', OVERLAY, '--init-page', INIT_PAGE, '--output-dir', outputDir];
+  return [CLI, '--cdp-endpoint', cdpUrl, '--caps', 'devtools', '--init-page', INIT_PAGE, '--output-dir', outputDir];
 }
 
 // A stdio MCP client: newline-delimited JSON-RPC over the child's stdin/stdout.
