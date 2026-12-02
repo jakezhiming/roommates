@@ -225,8 +225,10 @@ non-blocking error and runs the command anyway. So:
 
 1. `hooks.json` runs `sh .../write_guard.sh || exit 2`. That POSIX sh script decides "is the
    guard on?" before any Python runs: it exits 0 when `ROOMMATES_DISABLE` lists `write-guard` or
-   `all`, or when the config file has no `write-guard = true` line (the default). Only when the
-   guard is on does it start Python.
+   `all`, or when no line in the config file could turn it on (the default). The text check is
+   loose on purpose, so every TOML spelling counts, `hooks = { write-guard = true }` included: any
+   non-comment line with `write` and later `true` starts Python, which decides from the parsed
+   config. Otherwise it starts no Python.
 2. `hooks/write_guard.py` is a small stdlib-only wrapper. It runs the rules engine
    (`hooks/write_rules.py`) in a child process with an 8-second budget, under the 10-second hook
    timeout. A crash, a syntax error, a bad rule, a broken config file that turns the guard on,

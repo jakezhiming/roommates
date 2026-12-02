@@ -27,7 +27,8 @@ NAME = "write-guard"
 BUDGET_S = 8  # under the 10 s timeout hooks.json gives this hook
 HERE = os.path.dirname(os.path.realpath(__file__))
 BY_HAND = "Confirm it by hand."
-ENABLED_LINE = re.compile(r"""^[ \t]*(?:hooks\.)?["']?write-guard["']?[ \t]*=[ \t]*true\b""", re.M)
+# Could this line turn the guard on? Loose on purpose (see may_be_enabled).
+ENABLED_LINE = re.compile(r"^[ \t]*(?:write|\\[uU]|[^#\s].*?(?:write|\\[uU])).*\btrue\b", re.M)
 
 
 def ask(reason: str) -> None:
@@ -45,9 +46,11 @@ def config_file() -> str:
 
 
 def may_be_enabled(text: str) -> bool:
-    """A cheap textual pre-check: could this config turn the guard on? The rules engine makes
-    the real decision; this only spares a second Python process when the guard is plainly off
-    (and still works when the config file has a syntax error)."""
+    """A cheap textual pre-check: could this config turn the guard on? It only says no when no
+    line could: every way TOML can spell it (`[hooks]` + `write-guard = true`, dotted, quoted or
+    escaped keys, `hooks = { write-guard = true }`) has, on one non-comment line, `write` or a
+    backslash-u escape and later the word `true`. A false "maybe" costs one Python run; the rules engine
+    makes the real decision from the parsed config. It also works when the file doesn't parse."""
     return ENABLED_LINE.search(text) is not None
 
 

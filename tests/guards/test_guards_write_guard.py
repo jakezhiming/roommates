@@ -11,6 +11,7 @@ import sys
 
 import pytest
 import roommates_common as rc
+import write_guard as wg
 import write_rules as wr
 from guards_helpers import PLUGIN, decision
 
@@ -351,19 +352,56 @@ def test_on_without_python_blocks_through_hooks_json(env, tmp_path):
     assert r.returncode == 2 and "blocked to be safe" in r.stderr
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        '[hooks]\n"write-guard" = true\n',
-        "[hooks]\n  write-guard=true  # on\n",
-        "hooks.write-guard = true\n",
-        "[hooks]\n'write-guard' = true\n",
-    ],
-)
+# Every TOML spelling that turns the guard on. The sh pre-check used to miss the inline table
+# (and the escaped key), so the hook stayed silent while the doctor said "on".
+ENABLING = [
+    "[hooks]\nwrite-guard = true\n",
+    '[hooks]\n"write-guard" = true\n',
+    "[hooks]\n  write-guard=true  # on\n",
+    "[hooks]\n'write-guard' = true\n",
+    '["hooks"]\nwrite-guard = true\n',
+    "hooks.write-guard = true\n",
+    '"hooks"."write-guard" = true\n',
+    "hooks . 'write-guard' = true\n",
+    "hooks = { write-guard = true }\n",
+    'hooks = {"write-guard"=true, context-nudge = false}\n',
+    'hooks = { context-nudge = false, "write\\u002Dguard" = true }\n',
+]
+# Lines the loose pre-check lets through to Python, which then decides "off".
+LOOSE_BUT_OFF = [
+    "hooks = { write-guard = false, context-nudge = true }\n",
+    "[hooks]\nwrite-guard = false  # true once I trust it\n",
+    "[guards.write]\nnote = 'true'\n",
+]
+
+
+@pytest.mark.parametrize("line", ENABLING)
 def test_enabling_line_forms(env, tmp_path, line):
     env.write_config(line)
     r = wired(env, bash("ls"), path=bin_dir(tmp_path))
     assert r.returncode == 2  # seen as on: went on to look for python3
+    assert wg.may_be_enabled(line)
+
+
+@pytest.mark.parametrize("line", ENABLING + LOOSE_BUT_OFF)
+def test_hook_and_doctor_agree(env, tmp_path, line):
+    """Whatever the spelling, the hook enforces the rules exactly when the doctor says it's on."""
+    env.write_config(line + DROP)
+    on = rc.hook_enabled("write-guard", rc.parse_toml(line + DROP))
+    assert on == (line in ENABLING)
+    r = wired(env, bash("psql -c 'drop table x'"), path=bin_dir(tmp_path, "real"))
+    assert r.returncode == 0 and r.stderr == ""
+    assert (decision(r.stdout) or (None,))[0] == ("deny" if on else None)
+    doc = subprocess.run(
+        [sys.executable, os.path.join(PLUGIN, "doctor.py")], capture_output=True, text=True, env=env.subprocess_env(), timeout=30
+    )
+    hook_line = [x for x in doc.stdout.splitlines() if x.startswith("ok hook write-guard")]
+    assert hook_line and (": on (config)" if on else ": off (") in hook_line[0], doc.stdout
+
+
+def test_pre_check_ignores_comments_and_other_values():
+    for text in ("# write-guard = true\n", "  # hooks = { write-guard = true }\n", "[hooks]\nwrite-guard = trueish\n", "x = true\n"):
+        assert not wg.may_be_enabled(text), text
 
 
 def test_config_lookup(env, tmp_path):
