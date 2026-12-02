@@ -61,18 +61,40 @@ def read_meta(path: str) -> dict | None:
     return meta if isinstance(meta, dict) and meta.get("plugin") and meta.get("cli") else None
 
 
-def existing(d: str) -> dict:
-    """{filename: meta} for every roommates shim in `d`."""
-    out = {}
+def _scan(d: str) -> tuple:
+    """({filename: meta} for the shims roommates manages in `d`, [(filename, meta)] for files that
+    only look like one). A managed shim is a regular file directly in `d` named after the CLI its
+    header names, as `link` writes it. A renamed copy (`test-pg.bak`) or a symlink to a shim is
+    someone's own file: left alone."""
+    ours, copies = {}, []
     try:
         names = sorted(os.listdir(d))
     except OSError:
-        return out
+        return ours, copies
     for n in names:
-        meta = read_meta(os.path.join(d, n))
-        if meta is not None:
-            out[n] = meta
-    return out
+        path = os.path.join(d, n)
+        meta = read_meta(path)
+        if meta is None:
+            continue
+        if n == meta["cli"] and not os.path.islink(path) and os.path.isfile(path):
+            ours[n] = meta
+        else:
+            copies.append((n, meta))
+    return ours, copies
+
+
+def existing(d: str) -> dict:
+    """{filename: meta} for every roommates shim in `d` that roommates manages."""
+    return _scan(d)[0]
+
+
+def left_alone(d: str) -> list:
+    """Lines naming the files that look like shims but aren't ours to change."""
+    return [
+        f"leave   {cp.contract(os.path.join(d, n))} alone (a copy of the {meta['cli']} shim under another name or a link; "
+        "delete it yourself if you don't need it)"
+        for n, meta in _scan(d)[1]
+    ]
 
 
 def wanted(plugins: list) -> tuple:
@@ -131,7 +153,7 @@ def link(plugins: list, d: str, dry_run: bool = False) -> tuple:
             lines.append(f"{verb}remove {cp.contract(os.path.join(d, name))} ({meta['plugin']} no longer provides {meta['cli']})")
             if not dry_run:
                 os.unlink(os.path.join(d, name))
-    return lines, problems
+    return lines + left_alone(d), problems
 
 
 def unlink_all(d: str, dry_run: bool = False) -> list:
@@ -140,7 +162,7 @@ def unlink_all(d: str, dry_run: bool = False) -> list:
         lines.append(f"{'would ' if dry_run else ''}remove {cp.contract(os.path.join(d, name))}")
         if not dry_run:
             os.unlink(os.path.join(d, name))
-    return lines
+    return lines + left_alone(d) if lines else lines
 
 
 def check(plugins: list, d: str) -> list:
