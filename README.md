@@ -28,6 +28,9 @@ the browser also needs Node 22+ and Chrome or Chromium, `test-pg` Docker or Podm
 [uv](https://docs.astral.sh/uv/). The [guide](docs/guide/README.md) walks through a first
 parallel run on a small demo shop.
 
+Want only handoff and pickup between sessions? Install `roommates-sessions` on its own: it needs
+no other module. The core plugin only adds terminal shims and the worktree-sweep timer.
+
 roommates sends nothing out: no telemetry, no update checks. Everything it talks to is on your
 machine, such as Chrome's debugging port and your dev servers. The only downloads are what a
 module needs, when you install or first run it: `@playwright/mcp` and `postgres-mcp` at pinned
