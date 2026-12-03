@@ -219,7 +219,7 @@ def test_dry_run_changes_nothing(denv, fake_engine, h):
     assert "test-pg: would start roommates-test-pg-" in r.stderr and "ready" not in r.stderr
     assert "DSN=" not in r.stdout and "would be ready at: postgresql://postgres:postgres@127.0.0.1:" in r.stdout
     assert fake_engine.containers() == {}
-    assert set(fake_engine.verbs()) <= {"ps"}
+    assert set(fake_engine.verbs()) <= {"ps", "image"}  # read-only: listing, the image's volumes
     assert not os.path.exists(denv.state("test-pg", NAME + ".json"))
 
 
@@ -227,6 +227,33 @@ def test_not_ready_shows_logs(denv, fake_engine, h):
     port_range(denv, h)
     r = denv.run("test-pg", "start", env={"FAKE_ENGINE_NOT_READY": "1"})
     assert r.returncode == 1 and "did not become ready" in r.stderr and "fake log line" in r.stderr
+
+
+def test_container_that_exits_says_so(denv, fake_engine, h):
+    port_range(denv, h)
+    r = denv.run("test-pg", "start", env={"FAKE_ENGINE_EXITS": "1"})
+    assert r.returncode == 1 and "exited before it was ready" in r.stderr and "fake log line" in r.stderr
+    assert "within" not in r.stderr
+
+
+def test_tmpfs_follows_the_image_volumes(denv, fake_engine, h):
+    # postgres 18+ images declare /var/lib/postgresql and refuse to start with .../data mounted.
+    port_range(denv, h)
+    r = denv.run("test-pg", "start", env={"FAKE_ENGINE_VOLUMES": '{"/var/lib/postgresql":{}}'})
+    assert r.returncode == 0, r.stderr
+    argv = fake_engine.containers()[NAME]["argv"]
+    mounts = [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs"]
+    assert mounts == ["/var/lib/postgresql"]
+
+
+def test_missing_image_is_pulled_before_reading_its_volumes(denv, fake_engine, h):
+    port_range(denv, h)
+    r = denv.run("test-pg", "start", env={"FAKE_ENGINE_NO_IMAGE": "1"})
+    assert r.returncode == 0, r.stderr
+    verbs = fake_engine.verbs()
+    assert verbs.index("pull") < verbs.index("run")
+    argv = fake_engine.containers()[NAME]["argv"]
+    assert [argv[i + 1] for i, a in enumerate(argv) if a == "--tmpfs"] == ["/var/lib/postgresql", "/var/lib/postgresql/data"]
 
 
 def test_engine_failure_is_one_line(denv, fake_engine, h):

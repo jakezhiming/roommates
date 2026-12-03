@@ -2,7 +2,9 @@
 
 State lives in $FAKE_ENGINE_STATE: {name: {"labels": {...}, "running": bool, "dbs": [...], "argv": [...]}}.
 Every call is appended to $FAKE_ENGINE_CALLS as a JSON line. $FAKE_ENGINE_NOT_READY makes
-pg_isready fail; $FAKE_ENGINE_FAIL_RUN makes `run` fail.
+pg_isready fail; $FAKE_ENGINE_FAIL_RUN makes `run` fail; $FAKE_ENGINE_EXITS makes the container
+stop at once. `image inspect` reports $FAKE_ENGINE_VOLUMES (JSON, default a postgres <= 17 image's
+VOLUME) and fails while $FAKE_ENGINE_NO_IMAGE is set and nothing was pulled.
 """
 
 import json
@@ -37,6 +39,15 @@ def main(argv: list) -> int:
             if want in c["labels"]:
                 print(name)
         return 0
+    if verb == "image" and argv[1:2] == ["inspect"]:
+        if os.environ.get("FAKE_ENGINE_NO_IMAGE") and not os.path.exists(os.environ["FAKE_ENGINE_STATE"] + ".pulled"):
+            sys.stderr.write("Error: No such image\n")
+            return 1
+        print(os.environ.get("FAKE_ENGINE_VOLUMES", '{"/var/lib/postgresql/data":{}}'))
+        return 0
+    if verb == "pull":
+        open(os.environ["FAKE_ENGINE_STATE"] + ".pulled", "w").close()
+        return 0
     if verb == "inspect":
         args = argv[1:]
         if args[0] == "-f":
@@ -62,7 +73,7 @@ def main(argv: list) -> int:
             if a == "--label":
                 k, _, v = argv[i + 1].partition("=")
                 labels[k] = v
-        state[name] = {"labels": labels, "running": True, "dbs": ["postgres"], "argv": argv}
+        state[name] = {"labels": labels, "running": not os.environ.get("FAKE_ENGINE_EXITS"), "dbs": ["postgres"], "argv": argv}
         save(state)
         print("f" * 64)
         return 0
