@@ -29,7 +29,9 @@ Read the header it printed before the body.
 - **Process: running** (busy), or **may still be running**: the old session may still be
   working. Say so, don't touch its worktrees, and ask whether to go on anyway. A session that is
   running but idle is only kept open; carry on, but don't stop its servers or jobs without
-  asking.
+  asking. Before you stop or restart anything it started, end its process first (the pid is in
+  the header): `kill <pid>`, then check it exited. While it lives, each of its background jobs
+  that finishes wakes it for a full-price turn on a cold cache.
 - **Prompt cache: warm**: its next turn is cheap. Say "still warm for about N min; going back
   there is cheaper unless you want a fresh context" and ask whether to continue here.
 - Otherwise carry on.
@@ -59,6 +61,8 @@ Only what the digest names; don't rerun the old session's research or tests.
   don't create another. If it's gone but its branch has unmerged work, make a new worktree from
   that branch.
 - Don't redo finished work. Don't message the old session.
+- If you can rename sessions (the desktop app's session tools), name this one
+  "<old title> (cont.)".
 
 ## 6. Report, then go on
 
