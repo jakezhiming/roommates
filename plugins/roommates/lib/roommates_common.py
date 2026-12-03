@@ -684,11 +684,6 @@ def parent_pid(pid: int) -> int:
         return 0
 
 
-def session_id() -> str:
-    """This Claude Code session's id inside the Bash tool, else '' (a plain terminal)."""
-    return os.environ.get("CLAUDE_CODE_SESSION_ID", "")
-
-
 def claude_config_dir() -> str:
     """Claude Code's own config folder: $CLAUDE_CONFIG_DIR, else ~/.claude."""
     v = os.environ.get("CLAUDE_CONFIG_DIR", "")
@@ -749,49 +744,176 @@ def claude_sessions(live_only: bool = True) -> list:
     return out
 
 
+# ---------------------------------------------------------------------------------------------
+# Session identity across agent harnesses
+# ---------------------------------------------------------------------------------------------
+#
+# "Which session am I, and is it still alive?" Claude Code is the reference; the other harnesses
+# map onto the same answers:
+#
+#   harness      session id in a shell command   in a hook's stdin   owner process
+#   claude       $CLAUDE_CODE_SESSION_ID         session_id          `claude`, checked against
+#                                                                    <config>/sessions/<pid>.json
+#   codex        $CODEX_SESSION_ID               session_id          `codex` (CLI or app-server)
+#   grok         $GROK_SESSION_ID                session_id          `grok`
+#   antigravity  none known                      conversationId      `agy`, or the app
+#
+# Codex: read from its source (codex-rs/protocol/src/shell_environment.rs, and
+# core/src/hook_runtime.rs, where a hook's session_id is that same root-session id). Grok Build:
+# seen running (2.0.9, headless). Antigravity: from its docs only, so its process names are
+# unverified. docs/harnesses.md has the details.
+
+# (harness, the environment variable that carries the session id into its shell commands)
+SESSION_ENV = (("claude", "CLAUDE_CODE_SESSION_ID"), ("codex", "CODEX_SESSION_ID"), ("grok", "GROK_SESSION_ID"))
+HARNESSES = ("claude", "codex", "grok", "antigravity")
+
+
+def harness() -> str:
+    """Which agent harness runs this process: 'claude', 'codex', 'grok', 'antigravity', or ''
+    outside any. When exactly one session-id variable is set, it decides. Otherwise (none set,
+    or one agent started inside another, which inherits the outer one's variables) the nearest
+    ancestor process that looks like a harness decides."""
+    named = [h for h, v in SESSION_ENV if os.environ.get(v)]
+    if len(named) == 1:
+        return named[0]
+    for p in _ancestors():
+        h = process_harness(p)
+        if h and (not named or h in named):
+            return h
+    return named[0] if named else ""
+
+
+def session_id() -> str:
+    """This session's id inside the agent's shell tool, else '' (a plain terminal, or a harness
+    that exports no id, such as Antigravity). With only Claude Code's variable set this is
+    exactly $CLAUDE_CODE_SESSION_ID, and nothing else is looked at."""
+    found = [(h, os.environ.get(v, "")) for h, v in SESSION_ENV]
+    found = [(h, v) for h, v in found if v]
+    if len(found) <= 1:
+        return found[0][1] if found else ""
+    return dict(found).get(harness(), found[0][1])
+
+
+def event_session_id(event: dict) -> str:
+    """The session id in a hook's stdin event: `session_id` (Claude Code, Codex, Grok Build, which
+    also sends `sessionId`) or `conversationId` (Antigravity), else ''."""
+    for k in ("session_id", "sessionId", "conversationId"):
+        v = event.get(k)
+        if isinstance(v, str) and v:
+            return v
+    return ""
+
+
 def session_pid() -> int:
-    """The pid of the Claude Code process that owns this shell or hook: $CLAUDE_PID when set and
-    running, else the nearest ancestor with a live entry in Claude Code's session registry, else
-    the nearest ancestor whose command line looks like Claude Code, else 0."""
+    """The pid of the agent process that owns this shell or hook, else 0.
+
+    Claude Code, and a shell with no harness found: $CLAUDE_PID when set and running, else the
+    nearest ancestor with a live entry in Claude Code's session registry, else the nearest
+    ancestor whose command line looks like Claude Code. Another harness: its nearest ancestor
+    process, since no other harness keeps a registry known here."""
+    h = harness()
+    if h not in ("", "claude"):
+        for p in _ancestors():
+            if process_harness(p) == h:
+                return p
+        return 0
     v = os.environ.get("CLAUDE_PID", "")
     if v.isdigit() and pid_alive(int(v)):
         return int(v)
-    chain = []
-    pid = os.getppid()
-    for _ in range(16):
-        if pid <= 1:
-            break
-        chain.append(pid)
-        pid = parent_pid(pid)
+    chain = _ancestors()
     for p in chain:
         if claude_session_entry(p):
             return p
     for p in chain:
-        if _looks_like_claude(p):
+        if process_harness(p) == "claude":
             return p
     return 0
 
 
-def _looks_like_claude(pid: int) -> bool:
+def session_alive(pid: int, start: str | None = None) -> bool:
+    """Is the session whose agent process is `pid` still running? `start` is the proc_start()
+    token taken when the session was recorded; with it, a reused pid never passes. Without it,
+    a pid with a Claude Code registry record must still match that record.
+
+    Codex's app-server and the Antigravity app hold many conversations in one process, so for
+    them this says whether the app is up, not whether one conversation is still open."""
+    if pid <= 0 or not pid_alive(pid, start):
+        return False
+    if start is None and os.path.exists(os.path.join(claude_config_dir(), "sessions", f"{int(pid)}.json")):
+        return claude_session_entry(pid) is not None
+    return True
+
+
+def current_session() -> dict:
+    """Everything above for this process, for `roommates doctor` and bug reports:
+    {'harness', 'id', 'key', 'pid', 'start'}."""
+    pid = session_pid()
+    return {
+        "harness": harness(),
+        "id": session_id(),
+        "key": session_key(),
+        "pid": pid,
+        "start": proc_start(pid) if pid else None,
+    }
+
+
+def _ancestors(limit: int = 16) -> list:
+    """This process's ancestors, nearest first, without init."""
+    chain = []
+    pid = os.getppid()
+    for _ in range(limit):
+        if pid <= 1:
+            break
+        chain.append(pid)
+        pid = parent_pid(pid)
+    return chain
+
+
+def _cmdline(pid: int) -> list:
     try:
         if sys.platform.startswith("linux"):
             with open(f"/proc/{pid}/cmdline", "rb") as fh:
-                args = fh.read().split(b"\0")
-            cmd = " ".join(a.decode("utf-8", "replace") for a in args if a)
-        else:
-            cmd = subprocess.run(
-                ["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False
-            ).stdout
+                return [a.decode("utf-8", "replace") for a in fh.read().split(b"\0") if a]
+        out = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5, check=False)
+        return out.stdout.split()
     except (OSError, subprocess.TimeoutExpired):
-        return False
-    first = os.path.basename(cmd.split(" ", 1)[0]) if cmd else ""
-    return first == "claude" or "/claude-code/" in cmd or "@anthropic-ai/claude-code" in cmd
+        return []
+
+
+def process_harness(pid: int) -> str:
+    """Which harness `pid` looks like from its command line, or ''. Claude Code's test is the one
+    roommates has always used; the others match the executable (or, for a Node launcher, its
+    script): `codex` and its `codex-<target>` binary, `grok`, and `agy` or anything under an
+    `antigravity` folder."""
+    args = _cmdline(pid)
+    if not args:
+        return ""
+    cmd = " ".join(args)
+    exe = os.path.basename(args[0])
+    if exe == "claude" or "/claude-code/" in cmd or "@anthropic-ai/claude-code" in cmd:
+        return "claude"
+    launcher = " ".join(args[:2])
+    if exe == "codex" or exe.startswith("codex-") or "/@openai/codex/" in launcher:
+        return "codex"
+    if exe == "grok":
+        return "grok"
+    if exe == "agy" or "antigravity" in args[0].lower():
+        return "antigravity"
+    return ""
+
+
+# A time-ordered UUID (v7) starts with its creation time in milliseconds.
+_UUID7 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 def session_key(sid: str | None = None) -> str:
     """Short, filename-safe key for a session: the first 8 characters of its id, or 'manual'
-    outside Claude Code."""
+    outside a session. Codex's ids are time-ordered UUIDs whose first 8 characters change only
+    every 65 seconds, so two sessions started a minute apart would share them; those ids key on
+    their last 8 characters (random) instead."""
     s = sid if sid is not None else session_id()
+    if _UUID7.fullmatch(s):
+        return s[-8:].lower()
     s = re.sub(r"[^A-Za-z0-9_-]", "", s)[:8]
     return s or "manual"
 
@@ -990,13 +1112,26 @@ def log(name: str, msg: str, max_bytes: int = 1_000_000) -> None:
 # ---------------------------------------------------------------------------------------------
 
 
+# Other harnesses' names for the shell tool, as their hook events report it. Grok Build runs a
+# `Bash` matcher on its `run_terminal_command` tool but sends the real name, with the command in
+# `tool_input.command` as Claude Code does. (Antigravity's `run_command` keeps its command
+# elsewhere, so it needs more than a new name.)
+SHELL_TOOL_ALIASES = {"run_terminal_command": "Bash"}
+
+
 def read_event(stream: Any = None) -> dict:
-    """The hook's JSON event from stdin ({} when empty or not JSON)."""
+    """The hook's JSON event from stdin ({} when empty or not JSON), with another harness's
+    shell tool renamed to `Bash` so every hook's `tool_name` check covers it."""
     try:
         d = json.loads((stream or sys.stdin).read() or "{}")
-        return d if isinstance(d, dict) else {}
     except ValueError:
         return {}
+    if not isinstance(d, dict):
+        return {}
+    alias = SHELL_TOOL_ALIASES.get(d.get("tool_name"))
+    if alias:
+        d["tool_name"] = alias
+    return d
 
 
 def _emit(obj: dict) -> None:

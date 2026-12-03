@@ -251,3 +251,10 @@ def test_the_trap_is_real_and_the_guard_agrees():
         found[label] = subprocess.run(["bash", "-c", cmd], check=False).returncode == 0
         assert bool(g.self_matches(cmd)) == found[label], (label, cmd)
     assert found == {"plain": sys.platform != "darwin", "with -a": True, "bracketed": False}
+
+
+def test_grok_shell_tool_end_to_end(env):
+    """Through the hook script, as Grok Build calls it: its shell tool is `run_terminal_command`."""
+    ev = {"tool_name": "run_terminal_command", "tool_input": {"command": "pgrep -af job.py", "description": "x"}}
+    got = decision(env.run("self_match_guard.py", ev).stdout)  # -a: denied on macOS too
+    assert got and got[0] == "deny"
