@@ -16,6 +16,21 @@ flag is called out under **Changed**.
 - guards, memory: the shell-command guards work under Grok Build, which reads Claude Code plugins
   directly. Its hook events name the shell tool `run_terminal_command`, which every guard used to
   skip; `read_event()` now reports it as `Bash`.
+- guards, memory: the shell-command guards work under Codex CLI (checked on 0.173.0), which
+  installs roommates from its Claude marketplace (`codex plugin marketplace add`). Codex rejected
+  two of their answers and then ran the command anyway: a write-guard `ask` rule now blocks the
+  command and tells the model to hand it to the user, who can run it with `!` (a Codex hook
+  can't ask), and the memory
+  guard's `--maxWorkers` rewrite now carries the `allow` Codex needs (there it only swaps the
+  command in; Codex still checks the new command). Claude Code and Grok Build output is unchanged.
+- guards, memory, browser: every hook has a `statusMessage`, such as "roommates write guard (your
+  write rules)". Codex's hook trust review lists hooks by it (they showed as "Unnamed hook"), and
+  Claude Code shows it while the hook runs.
+
+### Changed
+
+- guards: the self-match guard's message no longer says Claude Code runs the command; it says
+  "your shell tool", and names `run_in_background` as Claude Code's.
 
 ### Fixed
 

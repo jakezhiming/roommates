@@ -538,3 +538,79 @@ def test_read_event_renames_other_harness_shell_tools():
     for name in ("Bash", "Monitor", "run_command", "Read"):
         assert rc.read_event(io.StringIO(json.dumps({"tool_name": name})))["tool_name"] == name
     assert rc.read_event(io.StringIO("[1]")) == {} and rc.read_event(io.StringIO("nope")) == {}
+
+
+# A PreToolUse event as Codex sends it (codex-rs/hooks/schema/generated/pre-tool-use.command.input.schema.json).
+CODEX_EVENT = {
+    "session_id": CODEX_ID,
+    "turn_id": "t-1",
+    "transcript_path": None,
+    "cwd": "/tmp",
+    "hook_event_name": "PreToolUse",
+    "model": "gpt-x",
+    "permission_mode": "default",
+    "tool_name": "Bash",
+    "tool_use_id": "call-1",
+    "tool_input": {"command": "npx jest"},
+}
+
+
+def test_event_harness():
+    assert rc.event_harness(CODEX_EVENT) == "codex"
+    assert rc.event_harness({"session_id": "s", "tool_name": "Bash", "tool_input": {}}) == "claude"
+    assert rc.event_harness({"session_id": "s", "sessionId": "s", "tool_name": "run_terminal_command"}) == "grok"
+    assert rc.event_harness(dict(CODEX_EVENT, sessionId="s")) == "grok"  # Grok's camelCase copies win
+    assert rc.event_harness({"conversationId": "c", "toolCall": {}}) == "antigravity"
+    assert rc.event_harness({}) == "claude"
+
+
+def _pre(**spec):
+    return {"hookSpecificOutput": dict({"hookEventName": "PreToolUse"}, **spec)}
+
+
+def test_for_harness_codex_ask_blocks():
+    out = rc.for_harness(_pre(permissionDecision="ask", permissionDecisionReason="pushes to main"), "codex")
+    spec = out["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "deny"
+    assert spec["permissionDecisionReason"] == "pushes to main\n" + rc.CODEX_ASK
+    assert rc.for_harness(_pre(permissionDecision="ask"), "codex")["hookSpecificOutput"]["permissionDecisionReason"] == rc.CODEX_ASK
+
+
+def test_for_harness_codex_rewrite_gets_allow():
+    out = rc.for_harness({"systemMessage": "m", **_pre(updatedInput={"command": "x"}, additionalContext="c")}, "codex")
+    assert out == {"systemMessage": "m", **_pre(updatedInput={"command": "x"}, additionalContext="c", permissionDecision="allow")}
+
+
+@pytest.mark.parametrize(
+    "out",
+    [
+        _pre(permissionDecision="deny", permissionDecisionReason="r"),
+        _pre(additionalContext="c"),
+        _pre(updatedInput={"command": "x"}, permissionDecision="deny", permissionDecisionReason="r"),
+        {"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "c"}},
+        {},
+    ],
+)
+def test_for_harness_codex_leaves_accepted_forms(out):
+    assert rc.for_harness(out, "codex") == out
+
+
+@pytest.mark.parametrize("h", ["claude", "grok", "antigravity", ""])
+def test_for_harness_others_unchanged(h):
+    for out in (_pre(permissionDecision="ask", permissionDecisionReason="r"), _pre(updatedInput={"command": "x"})):
+        assert rc.for_harness(out, h) == out
+
+
+def test_output_helpers_follow_the_event(monkeypatch, capsys):
+    """ask() and rewrite() write Codex's form only after reading a Codex event."""
+    monkeypatch.setattr(rc, "_event_harness", "claude")
+    rc.ask("r")
+    rc.rewrite({"command": "a"}, {"command": "b"}, "why")
+    claude = [json.loads(line)["hookSpecificOutput"] for line in capsys.readouterr().out.splitlines()]
+    assert claude[0]["permissionDecision"] == "ask" and "permissionDecision" not in claude[1]
+    rc.read_event(io.StringIO(json.dumps(CODEX_EVENT)))
+    rc.ask("r")
+    rc.rewrite({"command": "a"}, {"command": "b"}, "why")
+    codex = [json.loads(line)["hookSpecificOutput"] for line in capsys.readouterr().out.splitlines()]
+    assert codex[0]["permissionDecision"] == "deny" and codex[1]["permissionDecision"] == "allow"
+    assert codex[1]["updatedInput"] == {"command": "b"}

@@ -22,10 +22,13 @@ The first two now live in one place, the "Session identity across agent harnesse
 
 Codex and Antigravity are not installed in this WSL machine (no `codex` or `agy` on PATH).
 Codex's config folder exists on the Windows side (`C:\Users\…\.codex`), and Antigravity left
-data in `~/.gemini/antigravity` from January, but there is no binary to run. So:
+data in `~/.gemini/antigravity` from January. So:
 
 - **Codex**: read from its source (`openai/codex` main: `codex-rs/protocol/src/shell_environment.rs`,
-  `core/src/hook_runtime.rs`, `hooks/src/engine/output_parser.rs`, the hook JSON schemas). Not run.
+  `core/src/hook_runtime.rs`, `core/src/tools/registry.rs`, `hooks/src/engine/output_parser.rs`,
+  the hook JSON schemas). Then Codex CLI 0.173.0 was installed into a scratch folder (npm, no
+  global link) with a throwaway `CODEX_HOME`, and four headless `codex exec` sessions ran the
+  guards, then two interactive (TUI) sessions in a private tmux (see "Codex CLI" below).
 - **Grok Build**: installed (2.0.9) and run: five headless `grok -p` sessions on the free plan,
   with a probe hook recording each hook's input and environment. Interactive sessions not run.
 - **Antigravity**: its docs only (antigravity.google/docs: hooks, plugins, skills). Not run.
@@ -40,19 +43,67 @@ would have shared the same roommates key, and so one browser window and one test
 nearest `codex` ancestor. Caveat: Codex's app-server (desktop app, IDE extension) holds many
 threads in one process, so liveness there means "the app is up".
 
-**Hooks: close to Claude Code, three gaps.** Same events (including `SessionEnd`, 1 s default,
-3 s max), same snake_case stdin (`session_id`, `tool_name`, `tool_input.command`), the shell tool
-is matched as `Bash`, the matcher is an unanchored regex (so `Bash|Monitor` matches), and the
-output is Claude's `hookSpecificOutput` with `allow`/`deny`. The words are not Proceed/Block/Modify.
-Codex sets `CLAUDE_PLUGIN_ROOT` for plugin hooks.
+**Hooks: verdict: work, with `emit()` writing the two answers Codex accepts differently.**
+Same events (including `SessionEnd`, 1 s default, 3 s max), same snake_case stdin (`session_id`,
+`tool_name: "Bash"`, `tool_input.command`) plus `turn_id`, `model` and a few more; the matcher is
+an unanchored regex (so `Bash|Monitor` matches), and the output is Claude's `hookSpecificOutput`.
+Exit 2 with a reason on stderr blocks, as in Claude Code (`write_guard.sh` relies on this).
+Codex sets `CLAUDE_PLUGIN_ROOT` (and `PLUGIN_ROOT`) for plugin hooks.
 
-| What roommates does | Under Codex |
-|---|---|
-| `deny` (self-match guard, memory guard) | works |
-| `ask` (write guard rules with `decision = "ask"`) | rejected: "PreToolUse hook returned unsupported permissionDecision:ask". The hook counts as failed and the command runs. |
-| `rewrite` with no decision (memory guard caps jest workers, self-match guard fixes `pgrep -f`) | rejected: "updatedInput without permissionDecision:allow". The original command runs. Adding `allow` would also approve the command outright, which roommates avoids on purpose. |
-| `additionalContext` | works |
-| Plugin format | Codex has its own `.codex-plugin/plugin.json`. Whether it reads a Claude marketplace is not documented. Hooks need a trust review before they run. |
+**Install: Codex reads roommates' Claude marketplace as it is.** It does not pick up the plugins
+installed in Claude Code, but `codex plugin marketplace add <path or owner/repo>` accepts
+`.claude-plugin/marketplace.json` and lists all 7 plugins, and `codex plugin add
+roommates-guards@roommates` copies the plugin into `$CODEX_HOME/plugins/cache/`. No
+`~/.codex/hooks.json` is needed. Plugin hooks run only once the user has trusted them: at
+startup the TUI says "Hooks need review: 5 hooks are new or changed. Hooks can run outside the
+sandbox after you trust them" and offers Review, Trust all, or Continue without trusting. The
+review lists each hook by its `statusMessage` (else "Unnamed hook"), with its event, matcher,
+plugin and full command; every roommates hook now has one, such as "roommates write guard (your
+write rules)". Claude Code shows the same text while the hook runs. A headless check can pass
+`--dangerously-bypass-hook-trust` instead. Trust is pinned to the plugin's contents: after
+`codex plugin add` installed a changed roommates-guards, the next start asked again for its 4
+hooks.
+
+The TUI talks to a background server (`codex app-server`) that keeps running after the TUI
+exits, and it serves the plugin hooks it loaded at its start: after reinstalling a plugin, the
+new names only showed once that server was restarted (`/daemon` in the TUI, or stop it).
+
+`event_harness()` tells a Codex event by its `turn_id` (Claude Code sends none; Grok Build adds
+camelCase copies such as `sessionId`), not by the environment, which a Codex started from a
+Claude Code shell inherits. `emit()`, which every roommates hook writes through, then changes
+what Codex would reject:
+
+| What roommates does | Codex as is | Now |
+|---|---|---|
+| `deny` (write, self-match and memory guards) | works | unchanged |
+| `ask` (write guard rules with `decision = "ask"`, and its fail-closed errors) | rejected: "PreToolUse hook returned unsupported permissionDecision:ask". The hook counts as failed and **the command runs**. | becomes `deny`, with "Codex can't ask the user from a hook, so roommates blocked this command instead. Don't retry it or work around it: show the user the exact command … they can run it themselves by typing `!` and the command in Codex". Commands the user types with `!` don't go through hooks. Codex's `PermissionRequest` hook can't stand in: it runs only for commands Codex already asks about, and only allows or denies. |
+| rewrite with no decision (memory guard adds `--maxWorkers` to jest/vitest) | rejected: "updatedInput without permissionDecision:allow". The original, uncapped command runs. | gets `permissionDecision: allow`. In Codex this only swaps the command in: the new command still goes through Codex's sandbox, rules and approval (`registry.rs` replaces the payload and drops earlier safety checks). In Claude Code the same `allow` would approve the command outright, so it is added for Codex only. |
+| `additionalContext`, `systemMessage` | work | unchanged |
+
+Checked live on 0.173.0 (headless `codex exec`, workspace-write sandbox, this branch's plugins
+from a local marketplace, a fake `npx` that records its arguments):
+
+- write guard `ask` rule on `echo roommates-ask-probe > ask.txt`: blocked with the message above;
+  no file written.
+- write guard `deny` rule: blocked. Self-match guard on `pgrep -f sleep-probe-xyz`: blocked with
+  the bracketed fix.
+- memory guard on `npx jest a.test.ts`: ran as `npx jest --maxWorkers=4 a.test.ts`.
+- the rewrite does not skip Codex's checks: with a Codex rule forbidding only
+  `npx jest --maxWorkers=4 …`, the guarded run was refused ("rejected: …") while the control run
+  without the memory guard ran `npx jest a.test.ts`.
+
+Then in the TUI (default permissions):
+
+- each block shows as "Blocked by hook" with roommates' full message.
+- the rewrite still asks: with a Codex rule making `npx jest --maxWorkers=4 …` need approval,
+  Codex showed "Would you like to run the following command? … `$ npx jest --maxWorkers=4
+  a.test.ts`"; once approved it ran.
+- `!echo roommates-ask-probe > ask.txt`, typed by the user, ran; hooks don't see `!` commands.
+- asked in plain words to "create notes.txt containing the single line roommates-ask-probe,
+  using echo", the model hit the `ask` rule, didn't retry or work around it, and answered "To
+  approve it, run this exact command yourself in Codex: `!echo roommates-ask-probe > notes.txt`".
+
+Not checked: `roommates link`/doctor under Codex; the browser `SessionEnd` hook.
 
 ## Grok Build
 
@@ -109,20 +160,18 @@ One adapter in `common/`, and the hook scripts stay as they are:
 1. **Read**: `read_event()` turns each harness's stdin into the Claude shape the hooks already
    use (`session_id`, `tool_name: "Bash"`, `tool_input.command`), using `event_session_id()` and
    the event's shape (`toolCall` means Antigravity).
-2. **Write**: `deny`, `ask`, `rewrite` and `add_context` emit what the running harness accepts
-   (Grok accepts Claude's output as it is).
-   Codex: `ask` becomes `deny` with "needs your approval: …", and `rewrite` becomes a `deny` that
-   gives the fixed command, since `allow` would skip the user's approval. Antigravity: `decision`
-   and `overwrite.CommandLine`.
-3. **Install**: `roommates link --harness codex|antigravity` writes that harness's hook file
-   (`~/.codex/hooks.json`, `~/.gemini/config/hooks.json`) pointing at the stable shims in
-   `~/.local/bin`, not at `${CLAUDE_PLUGIN_ROOT}`, so a missing plugin root can never block every
-   command.
+2. **Write**: `emit()` (behind `deny`, `ask`, `rewrite` and `add_context`) writes what the
+   harness that sent the event accepts, via `for_harness()`. Grok and Claude Code: as is. Codex:
+   done (see above). Antigravity: `decision` and `overwrite.CommandLine`.
+3. **Install**: Codex needs nothing new (it installs from the Claude marketplace). For
+   Antigravity, `roommates link --harness antigravity` would write `~/.gemini/config/hooks.json`
+   pointing at the stable shims in `~/.local/bin`, not at `${CLAUDE_PLUGIN_ROOT}`, so a missing
+   plugin root can never block every command.
 4. **Session id where the harness gives none** (Antigravity): the `PreToolUse` hook
    prefixes the command with `export ROOMMATES_SESSION_ID=<conversation id>;` (Antigravity's
    `overwrite` can do this), and `session_id()` reads `ROOMMATES_SESSION_ID`.
 5. **No `SessionEnd`** (Antigravity): browser windows are already freed when their owner process
    dies, at the next lease sweep. That is good enough at first.
 
-Order: Grok is done (the tool-name mapping in `read_event()`). Next Codex (the `ask` and rewrite
-gaps), then Antigravity.
+Order: Grok is done (the tool-name mapping in `read_event()`), and Codex is done (`emit()`). Next
+Antigravity.

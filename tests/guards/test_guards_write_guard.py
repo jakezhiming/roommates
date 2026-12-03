@@ -189,6 +189,35 @@ def test_grok_shell_tool_is_checked(env):
     assert run_event(env, other).stdout == ""
 
 
+def codex_bash(cmd):
+    """A PreToolUse event as Codex sends it: Claude's fields plus `turn_id`."""
+    return bash(cmd, session_id="019a3c2e-7b1d-7f00-9c4e-5d2a8b6f1e37", turn_id="t-1", model="m", permission_mode="default")
+
+
+def test_codex_ask_blocks(env):
+    """Codex rejects `ask` and then runs the command, so under Codex an ask rule blocks it and
+    tells the model to leave it to the user. Deny rules stay deny."""
+    env.write_config(ON + PUSH + DROP)
+    d, reason = decision(run_event(env, codex_bash("git push origin main")).stdout)
+    assert d == "deny" and reason == "roommates write guard: pushes to the default branch\n" + wg.CODEX_ASK
+    assert decision(run_event(env, codex_bash("psql -c 'drop table x'")).stdout) == ("deny", "roommates write guard: drops a table")
+    assert run_event(env, codex_bash("git log")).stdout == ""
+
+
+def test_codex_engine_failure_blocks(env, tmp_path):
+    """The wrapper's own fail-closed asks become blocks under Codex too."""
+    env.write_config(ON + PUSH)
+    r = env.run("write_guard.py", codex_bash("ls"), plugin_dir=broken_copy(tmp_path, engine_src="raise SystemExit(3)\n"))
+    d, reason = decision(r.stdout)
+    assert d == "deny" and "rules engine failed" in reason and reason.endswith(wg.CODEX_ASK)
+
+
+def test_codex_ask_text_matches_common():
+    assert wg.CODEX_ASK == rc.CODEX_ASK
+    assert wg.from_codex(json.dumps(codex_bash("ls"))) and not wg.from_codex(json.dumps(bash("ls")))
+    assert not wg.from_codex(json.dumps(codex_bash("ls") | {"sessionId": "s"})) and not wg.from_codex("[1]")
+
+
 def run_event(env, event):
     return env.run("write_guard.py", event)
 

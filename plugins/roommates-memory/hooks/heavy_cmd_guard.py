@@ -12,7 +12,6 @@ Fails open on any error (`rc.run_hook`, and `|| true` in hooks.json). Kill switc
 
 from __future__ import annotations
 
-import json
 import os
 import re
 import sys
@@ -59,8 +58,7 @@ def hook(event: dict, cfg: dict) -> None:
 
     out = heavy_guard.decide(event, cfg)
     if out:
-        sys.stdout.write(json.dumps(out) + "\n")
-        sys.stdout.flush()
+        rc.emit(out)
 
 
 if __name__ == "__main__":

@@ -8,12 +8,14 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/self_match_guard.py\" || true",
-            "timeout": 10
+            "timeout": 10,
+            "statusMessage": "roommates self-match guard (pgrep/pkill)"
           },
           {
             "type": "command",
             "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/write_guard.sh\" || exit 2",
-            "timeout": 10
+            "timeout": 10,
+            "statusMessage": "roommates write guard (your write rules)"
           }
         ]
       },
@@ -23,7 +25,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/agent_model_nudge.py\" || true",
-            "timeout": 10
+            "timeout": 10,
+            "statusMessage": "roommates agent-model nudge"
           }
         ]
       }
@@ -34,7 +37,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/context_nudge.py\" || true",
-            "timeout": 10
+            "timeout": 10,
+            "statusMessage": "roommates context-size nudge"
           }
         ]
       }
