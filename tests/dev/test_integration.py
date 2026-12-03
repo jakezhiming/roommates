@@ -70,7 +70,10 @@ def test_test_pg_real_container(real_pg):
     assert dsn.startswith("postgresql://postgres:postgres@127.0.0.1:") and dsn.endswith("/test")
     port = dsn.rsplit(":", 1)[1].split("/")[0]
     mounts = subprocess.run(["docker", "exec", container, "cat", "/proc/mounts"], capture_output=True, text=True).stdout
-    assert any(line.split()[1] == "/var/lib/postgresql/data" and line.split()[2] == "tmpfs" for line in mounts.splitlines())
+    # The data directory sits on tmpfs: .../data on postgres <= 17 images, .../18/docker on 18+.
+    data_dir = psql(container, "SHOW data_directory")
+    under = [line.split() for line in mounts.splitlines() if (data_dir + "/").startswith(line.split()[1].rstrip("/") + "/")]
+    assert max(under, key=lambda m: len(m[1]))[2] == "tmpfs", (data_dir, under)
     fmt = '{{.HostConfig.Memory}} {{index .Config.Labels "roommates.test-pg"}}'
     assert subprocess.run(["docker", "inspect", "-f", fmt, container], capture_output=True, text=True).stdout.split() == [str(2**30), "1"]
     assert subprocess.run(["docker", "port", container, "5432/tcp"], capture_output=True, text=True).stdout.split() == [f"127.0.0.1:{port}"]
