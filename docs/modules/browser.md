@@ -79,8 +79,10 @@ Windows' `localhost:9222`. That works with mirrored networking (`networkingMode=
 networking it doesn't, and `browser-up` times out saying so. Set `wsl_use_linux_chrome = true` to
 run a Linux Chrome under WSLg instead.
 
-**Untested**: Windows Chrome from WSL2 and Linux Chrome under WSLg. All the tests and benchmarks
-below ran inside WSL2 against Playwright's Linux Chromium, headless.
+Windows Chrome from WSL2 has been driven from a live Claude Code session through the installed
+plugin, with Windows' localhost reachable from WSL: `lock`, its own window, `say`, navigate,
+click, a screenshot without the overlay, `stop`. **Untested**: Linux Chrome under WSLg. The tests
+and benchmarks below ran inside WSL2 against Playwright's Linux Chromium, headless.
 
 ## The rules, and the gotcha behind each
 
@@ -338,7 +340,6 @@ The demo recording (`scripts/record-demo/`) adds what the tests don't: a headed 
 Xvfb, three processes each holding its own lease and MCP connection, and real X input from
 `xdotool` for the person (a blocked click, **Take control**, scrolling, **Hand back**).
 
-**Not tested**: macOS; Windows Chrome from WSL2; Linux Chrome under WSLg; a physical mouse and
-keyboard on a real desktop (the tests use CDP input, the recording `xdotool`); the systemd and
-launchd services; how `browser_annotate` and the Playwright dashboard behave with the lock on;
-a live Claude Code session driving the browser through the installed plugin.
+**Not tested**: macOS; Linux Chrome under WSLg; a physical mouse and keyboard on a real desktop
+(the tests use CDP input, the recording `xdotool`); the launchd service; how `browser_annotate`
+and the Playwright dashboard behave with the lock on.

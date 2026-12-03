@@ -303,6 +303,7 @@ one test runs the real `pgrep` on the machine it's on and checks that the guard'
 agrees: on Linux the plain pattern finds its own shell, on macOS only `-a` does. CI runs that on
 a macOS runner.
 
-Not tested: a live Claude Code session driving these hooks as an installed plugin; they were
-fed events on stdin, by the tests and by hand. The `Task` tool name is matched for older Claude
+Each hook has also fired in a live Claude Code session with the plugin loaded: a denied
+self-matching `pgrep -f`, a write-guard rule, the helper-model nudge and the context nudge. The
+`Task` tool name is matched for older Claude
 Code releases but I haven't run one.

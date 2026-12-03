@@ -59,11 +59,11 @@ Then the checks only the core can make:
 
 ```
 $ roommates doctor
-roommates 1.0.0 on linux (Linux 6.8.0, Python 3.12.3)
+roommates 1.0.1 on linux (Linux 6.8.0, Python 3.12.3)
 Claude Code: 2.1.0 (Claude Code)
 config: ~/.config/roommates/config.toml parses
 
-roommates  1.0.0, installed: ~/.claude/plugins/cache/roommates/roommates/1.0.0
+roommates  1.0.1, installed: ~/.claude/plugins/cache/roommates/roommates/1.0.1
   ok python: 3.12.3
   ok python3: /usr/bin/python3
   ok config: ~/.config/roommates/config.toml
@@ -121,7 +121,7 @@ to check the file against the checkout's plugins.
 
 **The gotcha.** Claude Code installs a plugin into a versioned folder,
 `~/.claude/plugins/cache/roommates/roommates-memory/1.0.0/`, and the next update moves it to
-`.../0.2.0/` and removes the old one. A systemd unit whose `ExecStart` points into the old folder
+`.../1.1.0/` and removes the old one. A systemd unit whose `ExecStart` points into the old folder
 starts failing with `status=203/EXEC` the day after the update, and so does any alias in your
 shell config. Inside a session the right folder's `bin/` is on PATH; outside a session nothing
 is.
@@ -254,6 +254,6 @@ installed the earlyoom template, undo that by hand.
 - **macOS**: the launchd agents are only tested against a fake `launchctl` (the plist content
   and the commands are checked, and CI runs the tests on macOS), never loaded on a real Mac.
 - **systemd**: the unit files and the `systemctl` command sequence are checked in tests against a
-  fake `systemctl`. On a real Linux/WSL machine I have only run `install --dry-run`, not a real
-  install.
+  fake `systemctl`. On WSL2 I have also run a real install of the browser daemon and three
+  timers: units written, enabled, and the timers firing on schedule.
 - **WSL without systemd** is tested by faking the check, not on a distro with systemd off.
