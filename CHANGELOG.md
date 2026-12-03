@@ -7,6 +7,11 @@ flag is called out under **Changed**.
 
 ## [Unreleased]
 
+### Fixed
+
+- guards: the agent-model nudge names the model once. It read "If it really needs the session's
+  model (claude-...) (it writes code, …)", with two brackets in a row.
+
 ## [1.0.0] - 2026-12-03
 
 The first release: a marketplace of seven Claude Code plugins.

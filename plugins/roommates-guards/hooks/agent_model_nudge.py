@@ -143,7 +143,7 @@ def decide(event: dict, cfg: dict, now: float | None = None, root: str | None = 
         f"roommates agent-model nudge: this helper looks read-only ({desc!r}) and would run on {runs_on}. "
         "Read-only work (checks, reads, audits, sweeps, research, labelling) is usually fine on a cheaper model: "
         f'resend with `model: "{cheap}"`. '
-        f"If it really needs {runs_on} (it writes code, or it is a hard judgment call), resend this exact call "
+        "If it really needs that model (it writes code, or it is a hard judgment call), resend this exact call "
         f"unchanged within {window:g} minutes and it goes through."
     )
 

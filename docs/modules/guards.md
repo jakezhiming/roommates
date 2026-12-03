@@ -155,7 +155,7 @@ it is denied once:
 roommates agent-model nudge: this helper looks read-only ('Audit the login flow') and would run
 on the session's model (claude-opus-...). Read-only work (checks, reads, audits, sweeps,
 research, labelling) is usually fine on a cheaper model: resend with `model: "sonnet"`. If it
-really needs the session's model (it writes code, or it is a hard judgment call), resend this
+really needs that model (it writes code, or it is a hard judgment call), resend this
 exact call unchanged within 30 minutes and it goes through.
 ```
 
