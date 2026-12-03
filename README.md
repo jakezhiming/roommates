@@ -28,6 +28,11 @@ the browser also needs Node 22+ and Chrome or Chromium, `test-pg` Docker or Podm
 [uv](https://docs.astral.sh/uv/). The [guide](docs/guide/README.md) walks through a first
 parallel run on a small demo shop.
 
+roommates sends nothing out: no telemetry, no update checks. Everything it talks to is on your
+machine, such as Chrome's debugging port and your dev servers. The only downloads are what a
+module needs, when you install or first run it: `@playwright/mcp` and `postgres-mcp` at pinned
+versions, and the `postgres:17-alpine` image for `test-pg`.
+
 ## Why I built this
 
 I run five to ten Claude Code sessions at once on one laptop, each on its own branch. One agent
@@ -143,4 +148,4 @@ On WSL2, also delete the Windows Chrome profile, `%LOCALAPPDATA%\roommates`, fro
 ## More
 
 [Guide](docs/guide/README.md) · [DESIGN.md](DESIGN.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) ·
-[CHANGELOG.md](CHANGELOG.md) · [MIT License](LICENSE). No telemetry, no update checks.
+[CHANGELOG.md](CHANGELOG.md) · [MIT License](LICENSE)
