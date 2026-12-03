@@ -1,6 +1,6 @@
 {
   "name": "roommates-memory",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Keep a laptop alive under many sessions: cap jest workers, block process fan-outs, hold heavy commands until RAM frees up, and watch memory.",
   "author": {
     "name": "Jake Zhi Ming",
