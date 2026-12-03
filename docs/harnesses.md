@@ -1,8 +1,8 @@
 # Other agent harnesses
 
-roommates is built for Claude Code. This page records what it would take to run its plugins
-under Codex CLI, Grok Build and Antigravity: what each harness gives, what already works, and
-what breaks. Checked on 2026-12-03.
+roommates is built for Claude Code, and since 1.1.0 its shell-command guards also work under Codex
+CLI and Grok Build. This page records what each of those harnesses and Antigravity gives, what
+already works, and what breaks. Checked on 2026-12-03.
 
 ## What roommates needs from a harness
 

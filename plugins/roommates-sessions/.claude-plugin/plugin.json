@@ -1,6 +1,6 @@
 {
   "name": "roommates-sessions",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Session continuity: digest and pick up an old session, hand off to a new one, move work between checkout and worktree, sweep finished worktrees.",
   "author": {
     "name": "Jake Zhi Ming",

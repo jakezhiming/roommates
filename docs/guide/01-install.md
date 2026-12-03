@@ -105,18 +105,18 @@ Run it any time something seems off. Each plugin's checks print under its name, 
 
 ```
 $ roommates doctor
-roommates 1.0.1 on wsl (Linux 6.6.114.1-microsoft-standard-WSL2, Python 3.12.3)
+roommates 1.1.0 on wsl (Linux 6.6.114.1-microsoft-standard-WSL2, Python 3.12.3)
 Claude Code: 2.1.323 (Claude Code)
 config: ~/.config/roommates/config.toml parses
 
-roommates-memory  1.0.1, installed: ~/.claude/plugins/cache/roommates/roommates-memory/1.0.1
+roommates-memory  1.1.0, installed: ~/.claude/plugins/cache/roommates/roommates-memory/1.1.0
   ok python: 3.12.3
   ok memory source: /proc/meminfo
   ok config: [memory] valid
   ok thresholds: 19.5 GB RAM: heavy commands leave 2.9 GB, warn < 3.9, stop idle sessions < 2.3, stop an agent job < 1.2 GB RAM
   ok hook: heavy-cmd-guard on
 
-roommates-sessions  1.0.1, installed: ~/.claude/plugins/cache/roommates/roommates-sessions/1.0.1
+roommates-sessions  1.1.0, installed: ~/.claude/plugins/cache/roommates/roommates-sessions/1.1.0
   ok git: 2.43
   ok config: [sessions] is valid
   warn worktree-roots: empty, so worktree-sweep does nothing; set [sessions] worktree_roots = ["~/code"]

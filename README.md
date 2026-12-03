@@ -2,9 +2,10 @@
 
 [![CI](https://github.com/jakezhiming/roommates/actions/workflows/ci.yml/badge.svg)](https://github.com/jakezhiming/roommates/actions/workflows/ci.yml)
 
-House rules for running many Claude Code sessions on one machine. roommates is a set of Claude
-Code plugins that settles what parallel sessions share while they run: the browser, dev-server
-ports, test databases, RAM, worktrees and context. It doesn't change how an agent thinks or works.
+House rules for running many coding-agent sessions on one machine. roommates is a set of plugins,
+built for Claude Code and also loaded by Codex CLI and Grok Build, that settles what parallel
+sessions share while they run: the browser, dev-server ports, test databases, RAM, worktrees and
+context. It doesn't change how an agent thinks or works.
 
 ![Three browser windows of one shared Chromium, each with an orange frame and a pill naming its session and current step, next to a terminal listing three browser leases; a person clicks Take control in one window, uses it and hands it back](docs/assets/demo.gif)
 
@@ -35,6 +36,24 @@ roommates sends nothing out: no telemetry, no update checks. Everything it talks
 machine, such as Chrome's debugging port and your dev servers. The only downloads are what a
 module needs, when you install or first run it: `@playwright/mcp` and `postgres-mcp` at pinned
 versions, and the `postgres:17-alpine` image for `test-pg`.
+
+### Other agents
+
+Codex CLI and Grok Build load these same plugins. Under both, roommates tells their sessions
+apart, and the shell-command guards (memory, self-match, write) work: checked live on Codex
+0.173.0 and Grok Build 2.0.9. The browser, the dev-server and test-pg tools and the session skills
+haven't been run under either yet. `pickup` and the context nudge read Claude Code transcripts
+only. Antigravity isn't supported yet. [docs/harnesses.md](docs/harnesses.md) has what each
+harness gives and what was checked.
+
+```sh
+codex plugin marketplace add jakezhiming/roommates
+codex plugin add roommates-guards@roommates     # and any other module
+```
+
+Codex asks you to trust the new hooks at its next start. A Codex hook can't ask the user, so
+there a write-guard `ask` rule blocks the command instead, and you run it yourself with `!`.
+Grok Build needs no install step: it loads the plugins you installed in Claude Code.
 
 ## Why I built this
 
@@ -97,13 +116,15 @@ macOS on 3.9 only), the browser's Node tests in headless Chromium, `claude plugi
 ruff, shellcheck and a link check. While the repo was private it ran a reduced set: Linux on
 Python 3.12, without the browser and validate jobs. Since 1.0.1 every hook has also fired in a
 live Claude Code session, and the installed browser plugin has driven Windows Chrome from one.
+Since 1.1.0 the guards and the memory hook have also run live under Codex CLI 0.173.0
+(headless and its terminal app) and Grok Build 2.0.9 (headless); see [docs/harnesses.md](docs/harnesses.md).
 
 | Module | Linux CI | macOS CI | WSL2 (my machine) | Not run anywhere yet |
 |---|---|---|---|---|
 | core | all tests | all tests; launchd against a fake `launchctl` | all tests; a real systemd install of four services | a real launchd install |
 | browser | Python tests; Node e2e in headless Chromium | Python tests | all tests and benchmarks; headed Chromium under Xvfb, real X input (demo recording); Windows Chrome driven from a live session; the service under systemd | macOS Chrome, WSLg |
-| guards | all tests | all tests, plus the real BSD `pgrep` check | all tests; each hook in a live session | the older `Task` tool name |
-| memory | all tests, fake process tables | all tests | all tests; `mem-watch --status` and `--dry-run` for real; the hook in a live session; the timers under systemd | the stop and kill paths for real; memory read on a real Mac |
+| guards | all tests | all tests, plus the real BSD `pgrep` check | all tests; each hook in a live session; under Codex and Grok Build | the older `Task` tool name; interactive Grok sessions |
+| memory | all tests, fake process tables | all tests | all tests; `mem-watch --status` and `--dry-run` for real; the hook in a live session, also under Codex and Grok Build; the timers under systemd | the stop and kill paths for real; memory read on a real Mac |
 | dev | all tests; a real `test-pg` container (the `pg-mcp` one skips: CI has no `uv`) | all but the Docker tests | all tests, including a real `test-pg` container and `postgres-mcp` over HTTP | Podman, macOS `lsof`, the `pg-mcp` service |
 | sessions | all tests | all tests | all tests, and by hand | macOS `ps`/`lsof`/`pbcopy`, a real Windows clipboard |
 | prompt-lint | all tests | all tests | all tests | the macOS managed-policy path |
