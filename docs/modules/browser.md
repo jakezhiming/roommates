@@ -27,7 +27,7 @@ sessions share one visible browser with a person watching it.
 | `browser/cdp.mjs` | The small CDP client `browser-lock` uses to open and close windows. |
 | SessionEnd hook | Frees the window when a session ends. |
 | `browser` skill | The driving rules, in short. |
-| `.mcp.json` | Points every session at `http://localhost:${ROOMMATES_BROWSER_MCP_PORT:-18510}/mcp`. |
+| `.mcp.json` | Points every session at `http://localhost:${ROOMMATES_BROWSER_MCP_PORT:-18510}/mcp`, with a 2-minute call timeout. |
 
 The tools should show up in a session as `mcp__plugin_roommates-browser_browser__browser_*`
 (`/mcp` lists them).
@@ -287,6 +287,16 @@ a 5 s action timeout.)
 
 **How**: the init page sets the context's defaults to 8 s for actions and 30 s for navigation
 (`action_timeout_ms`, `navigation_timeout_ms`).
+
+### Calls that never return
+
+**Gotcha**: the MCP's own setup for a call (CDP attach, the init page, bringing the tab to the
+front) has no timeout. A tab that blocks CDP attach holds the call open, and every later call
+from that session queues behind it.
+
+**How**: `.mcp.json` sets `"timeout": 120000`, so Claude Code gives up on a call that has sent
+nothing back for 2 minutes. To find the step that hung, the service logs each Playwright call's
+start and end: `journalctl --user -u roommates-browser-mcp --since -10min | grep pw:api`.
 
 ## Robustness
 
