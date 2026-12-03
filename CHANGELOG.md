@@ -7,6 +7,22 @@ flag is called out under **Changed**.
 
 ## [Unreleased]
 
+### Added
+
+- common: session identity for other agent harnesses. `session_id()`, `session_pid()` and the new
+  `harness()`, `session_alive()`, `event_session_id()` and `current_session()` answer for Codex
+  (`$CODEX_SESSION_ID`) and Grok Build (`$GROK_SESSION_ID`) as well as Claude Code, whose answers
+  are unchanged. See [docs/harnesses.md](docs/harnesses.md).
+- guards, memory: the shell-command guards work under Grok Build, which reads Claude Code plugins
+  directly. Its hook events name the shell tool `run_terminal_command`, which every guard used to
+  skip; `read_event()` now reports it as `Bash`.
+
+### Fixed
+
+- common: two Codex sessions started within about a minute of each other no longer share one
+  session key (and so one browser window and one test database). Codex ids are time-ordered UUIDs
+  whose first 8 characters are the creation time; those ids now key on their last 8 characters.
+
 ## [1.0.1] - 2026-12-03
 
 ### Fixed

@@ -75,6 +75,8 @@ one another. The shared library lives once in `common/roommates_common.py`, and
 `scripts/sync-common` copies it into each plugin's `lib/`. CI fails when a copy drifts.
 It holds: config loading, platform detection, paths, notifications, session identity, a lease
 helper, and hook I/O helpers (read the event, allow, deny, ask, rewrite, kill switch).
+Session identity also covers other agent harnesses (Codex, Grok Build, Antigravity); what
+each gives and lacks is in [docs/harnesses.md](docs/harnesses.md).
 
 ### Stable paths for things outside Claude Code
 

@@ -409,3 +409,132 @@ def test_is_wsl_needs_interop_and_never_counts_containers(tmp_path, monkeypatch)
     assert rc.is_wsl(str(tmp_path))
     monkeypatch.setattr(sys, "platform", "darwin")
     assert not rc.is_wsl(str(tmp_path))
+
+
+# --- session identity across harnesses -------------------------------------------------------
+
+CODEX_ID = "019a3c2e-7b1d-7f00-9c4e-5d2a8b6f1e37"  # a UUIDv7, the shape of Codex's ids
+
+
+@pytest.fixture
+def no_harness_env(monkeypatch):
+    for _, var in rc.SESSION_ENV:
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("CLAUDE_PID", raising=False)
+
+
+def fake_tree(monkeypatch, tree):
+    """Pretend this process's ancestors are `tree`: [(pid, argv), ...], nearest first."""
+    monkeypatch.setattr(rc, "_ancestors", lambda limit=16: [p for p, _ in tree])
+    monkeypatch.setattr(rc, "_cmdline", lambda pid: dict(tree).get(pid, []))
+
+
+@pytest.mark.parametrize(
+    "argv, want",
+    [
+        (["claude", "--resume"], "claude"),
+        (["node", "/usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"], "claude"),
+        (["/home/u/.local/share/claude-code/bin/x"], "claude"),
+        (["node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"], "codex"),
+        (["/usr/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex", "resume"], "codex"),
+        (["/opt/codex-x86_64-unknown-linux-musl", "app-server"], "codex"),
+        (["/home/u/.local/bin/grok"], "grok"),
+        (["/home/u/.local/bin/agy", "-p", "hi"], "antigravity"),
+        (["/home/u/.antigravity-server/bin/abc/node", "server.js"], "antigravity"),
+        (["bash", "-c", "echo codex grok agy"], ""),
+        (["python3", "train.py", "--out", "/x/antigravity/y"], ""),
+        ([], ""),
+    ],
+)
+def test_process_harness(monkeypatch, argv, want):
+    monkeypatch.setattr(rc, "_cmdline", lambda pid: argv)
+    assert rc.process_harness(123) == want
+
+
+def test_session_id_claude_only_is_unchanged(no_harness_env, monkeypatch):
+    def boom(limit=16):
+        raise AssertionError("no process walk when only Claude Code's id is set")
+
+    monkeypatch.setattr(rc, "_ancestors", boom)
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "abcd1234-ffff")
+    assert (rc.session_id(), rc.harness(), rc.session_key()) == ("abcd1234-ffff", "claude", "abcd1234")
+
+
+def test_session_id_codex(no_harness_env, monkeypatch):
+    monkeypatch.setenv("CODEX_SESSION_ID", CODEX_ID)
+    assert (rc.session_id(), rc.harness()) == (CODEX_ID, "codex")
+
+
+def test_nested_harness_nearest_ancestor_wins(no_harness_env, monkeypatch):
+    # Codex started from a Claude Code Bash tool: its shells inherit CLAUDE_CODE_SESSION_ID too.
+    monkeypatch.setenv("CLAUDE_CODE_SESSION_ID", "c1aude00-0000")
+    monkeypatch.setenv("CODEX_SESSION_ID", CODEX_ID)
+    fake_tree(monkeypatch, [(30, ["bash"]), (20, ["codex"]), (10, ["claude"])])
+    assert (rc.harness(), rc.session_id(), rc.session_pid()) == ("codex", CODEX_ID, 20)
+    # ...and the reverse: Claude Code started inside Codex.
+    fake_tree(monkeypatch, [(30, ["bash"]), (20, ["claude"]), (10, ["codex"])])
+    assert (rc.harness(), rc.session_id()) == ("claude", "c1aude00-0000")
+    # No harness process found: Claude Code first, as before.
+    fake_tree(monkeypatch, [(30, ["bash"])])
+    assert rc.session_id() == "c1aude00-0000"
+
+
+def test_harness_without_env_comes_from_ancestors(no_harness_env, monkeypatch):
+    fake_tree(monkeypatch, [(30, ["bash"]), (20, ["/home/u/.local/bin/agy"]), (10, ["systemd"])])
+    assert (rc.harness(), rc.session_id(), rc.session_key(), rc.session_pid()) == ("antigravity", "", "manual", 20)
+    fake_tree(monkeypatch, [(30, ["bash"]), (10, ["tmux"])])
+    assert (rc.harness(), rc.session_pid()) == ("", 0)
+
+
+def test_session_key_uses_random_tail_of_time_ordered_ids():
+    # Two Codex sessions started 30 s apart share their first 8 characters.
+    a, b = "019a3c2e-7b1d-7f00-9c4e-5d2a8b6f1e37", "019a3c2e-f3a0-7c11-8d02-aa41c07b9e12"
+    assert a[:8] == b[:8] and rc.session_key(a) != rc.session_key(b)
+    assert rc.session_key(a) == "8b6f1e37"
+    # Claude Code's random (v4) ids keep their first 8 characters.
+    assert rc.session_key("3f2b8c1d-4e5f-4a6b-9c7d-0e1f2a3b4c5d") == "3f2b8c1d"
+
+
+def test_event_session_id():
+    assert rc.event_session_id({"session_id": "s", "sessionId": "t"}) == "s"
+    assert rc.event_session_id({"sessionId": "t"}) == "t"
+    assert rc.event_session_id({"conversationId": "u"}) == "u"
+    assert rc.event_session_id({"session_id": None}) == ""
+    assert rc.event_session_id({}) == ""
+
+
+def test_session_alive(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    me = os.getpid()
+    assert rc.session_alive(me) and rc.session_alive(me, rc.proc_start(me))
+    assert not rc.session_alive(0) and not rc.session_alive(me, "not-my-start")
+    if sys.platform.startswith("linux"):  # a Claude Code record for another process under this pid
+        (tmp_path / "sessions").mkdir()
+        (tmp_path / "sessions" / f"{me}.json").write_text(json.dumps({"pid": me, "procStart": "1"}))
+        assert not rc.session_alive(me)
+        assert rc.session_alive(me, rc.proc_start(me))  # the start token is proof enough
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_current_session_under_a_process_named_codex(tmp_path):
+    """End to end on real processes: a shell whose executable is called `codex` runs Python,
+    which finds that shell as its session owner."""
+    fake = tmp_path / "codex"
+    fake.symlink_to("/bin/sh")
+    probe = "import sys, json; sys.path.insert(0, %r); import roommates_common as rc; print(json.dumps(rc.current_session()))"
+    probe %= os.path.join(ROOT, "common")
+    env = {k: v for k, v in os.environ.items() if k not in ("CLAUDE_CODE_SESSION_ID", "CLAUDE_PID")}
+    env["CODEX_SESSION_ID"] = CODEX_ID
+    r = subprocess.run([str(fake), "-c", f'{sys.executable} -c "{probe}"; echo "$$"'], capture_output=True, text=True, env=env)
+    got, shell_pid = r.stdout.splitlines()
+    got = json.loads(got)
+    assert got["harness"] == "codex" and got["id"] == CODEX_ID and got["key"] == "8b6f1e37"
+    assert got["pid"] == int(shell_pid) and got["start"]
+
+
+def test_read_event_renames_other_harness_shell_tools():
+    grok = rc.read_event(io.StringIO(json.dumps({"tool_name": "run_terminal_command", "tool_input": {"command": "ls"}})))
+    assert grok["tool_name"] == "Bash" and grok["tool_input"] == {"command": "ls"}
+    for name in ("Bash", "Monitor", "run_command", "Read"):
+        assert rc.read_event(io.StringIO(json.dumps({"tool_name": name})))["tool_name"] == name
+    assert rc.read_event(io.StringIO("[1]")) == {} and rc.read_event(io.StringIO("nope")) == {}

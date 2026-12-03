@@ -180,6 +180,19 @@ def test_ask_and_deny(env):
     assert r.returncode == 0 and r.stdout == ""
 
 
+def test_grok_shell_tool_is_checked(env):
+    """Grok Build runs this hook on its shell tool, `run_terminal_command`, with Claude's fields."""
+    env.write_config(ON + PUSH + DROP)
+    grok = bash("psql -c 'drop table x'", tool_name="run_terminal_command", sessionId="s", toolName="run_terminal_command")
+    assert decision(run_event(env, grok).stdout)[0] == "deny"
+    other = bash("psql -c 'drop table x'", tool_name="run_command")  # Antigravity: not a Bash call
+    assert run_event(env, other).stdout == ""
+
+
+def run_event(env, event):
+    return env.run("write_guard.py", event)
+
+
 def test_on_without_rules_allows(env):
     env.write_config(ON)
     assert run(env, "git push origin main").stdout == ""
