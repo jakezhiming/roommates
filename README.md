@@ -92,16 +92,16 @@ sessions on the extension navigating each other's tabs), Playwright's tools, WSL
 CI runs `pytest` on `ubuntu-24.04` and `macos-15` with Python 3.9 and 3.12 (pull requests:
 macOS on 3.9 only), the browser's Node tests in headless Chromium, `claude plugin validate`,
 ruff, shellcheck and a link check. While the repo was private it ran a reduced set: Linux on
-Python 3.12, without the browser and validate jobs. No hook has run as an installed plugin in a
-live Claude Code session yet: they were fed events on stdin, here and in a fresh-install container.
+Python 3.12, without the browser and validate jobs. Since 1.0.1 every hook has also fired in a
+live Claude Code session, and the installed browser plugin has driven Windows Chrome from one.
 
 | Module | Linux CI | macOS CI | WSL2 (my machine) | Not run anywhere yet |
 |---|---|---|---|---|
-| core | all tests | all tests; launchd against a fake `launchctl` | all tests; `services install --dry-run` | a real systemd or launchd install |
-| browser | Python tests; Node e2e in headless Chromium | Python tests | all tests and benchmarks; headed Chromium under Xvfb, real X input (demo recording) | macOS Chrome, Windows Chrome from WSL2, WSLg, the service |
-| guards | all tests | all tests, plus the real BSD `pgrep` check | all tests | the older `Task` tool name |
-| memory | all tests, fake process tables | all tests | all tests; `mem-watch --status` and `--dry-run` for real | the stop and kill paths for real; memory read on a real Mac |
-| dev | all tests; a real `test-pg` container (the `pg-mcp` one skips: CI has no `uv`) | all but the Docker tests | all tests, including a real `test-pg` container and `postgres-mcp` over HTTP | Podman, macOS `lsof`, the services |
+| core | all tests | all tests; launchd against a fake `launchctl` | all tests; a real systemd install of four services | a real launchd install |
+| browser | Python tests; Node e2e in headless Chromium | Python tests | all tests and benchmarks; headed Chromium under Xvfb, real X input (demo recording); Windows Chrome driven from a live session; the service under systemd | macOS Chrome, WSLg |
+| guards | all tests | all tests, plus the real BSD `pgrep` check | all tests; each hook in a live session | the older `Task` tool name |
+| memory | all tests, fake process tables | all tests | all tests; `mem-watch --status` and `--dry-run` for real; the hook in a live session; the timers under systemd | the stop and kill paths for real; memory read on a real Mac |
+| dev | all tests; a real `test-pg` container (the `pg-mcp` one skips: CI has no `uv`) | all but the Docker tests | all tests, including a real `test-pg` container and `postgres-mcp` over HTTP | Podman, macOS `lsof`, the `pg-mcp` service |
 | sessions | all tests | all tests | all tests, and by hand | macOS `ps`/`lsof`/`pbcopy`, a real Windows clipboard |
 | prompt-lint | all tests | all tests | all tests | the macOS managed-policy path |
 
