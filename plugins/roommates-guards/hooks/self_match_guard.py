@@ -205,13 +205,13 @@ def fixed_command(cmd: str, call: Call) -> str | None:
 
 
 HOW = (
-    "Claude Code runs this whole command as `bash -c '<command>'`, so that shell's own command line "
+    "Your shell tool runs this whole command as `bash -c '<command>'`, so that shell's own command line "
     "contains the pattern and matches it: a wait loop never ends, an alive check always says alive, "
     "and pkill kills this shell."
 )
 WAIT = (
-    "To wait for a job, run the job itself in the background (run_in_background: you are told when it "
-    "exits), or keep its pid and loop on `while kill -0 <pid> 2>/dev/null; do sleep 2; done`."
+    "To wait for a job, run the job itself in the background (in Claude Code, run_in_background tells you "
+    "when it exits), or keep its pid and loop on `while kill -0 <pid> 2>/dev/null; do sleep 2; done`."
 )
 
 

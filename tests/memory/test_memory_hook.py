@@ -329,6 +329,18 @@ def test_hook_process_rewrites(tmp_path):
     assert json.loads(r.stdout)["hookSpecificOutput"]["updatedInput"]["command"] == "npx jest --maxWorkers=4 a.ts"
 
 
+def test_hook_process_rewrites_under_codex(tmp_path):
+    """Codex applies a rewrite only with permissionDecision allow (it then still runs its own
+    approval check on the new command), so the hook adds it for a Codex event."""
+    (tmp_path / "config.toml").write_text("[memory]\nhold_heavy = false\n")
+    r = run_hook(json.dumps(event("npx jest a.ts", turn_id="t-1", model="m", permission_mode="default")))
+    spec = json.loads(r.stdout)["hookSpecificOutput"]
+    assert spec["permissionDecision"] == "allow" and spec["updatedInput"]["command"] == "npx jest --maxWorkers=4 a.ts"
+    assert "--maxWorkers=4" in spec["additionalContext"]
+    claude = json.loads(run_hook(json.dumps(event("npx jest a.ts"))).stdout)["hookSpecificOutput"]
+    assert "permissionDecision" not in claude
+
+
 @pytest.mark.parametrize("how", [{"ROOMMATES_DISABLE": "heavy-cmd-guard"}, {"ROOMMATES_DISABLE": "all"}, "config"])
 def test_hook_kill_switch(tmp_path, how):
     if how == "config":

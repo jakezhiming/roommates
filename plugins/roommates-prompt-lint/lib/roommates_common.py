@@ -1119,35 +1119,89 @@ def log(name: str, msg: str, max_bytes: int = 1_000_000) -> None:
 SHELL_TOOL_ALIASES = {"run_terminal_command": "Bash"}
 
 
+def event_harness(event: dict) -> str:
+    """Which harness sent this hook event, from its shape alone. (Not from the environment: a
+    harness started from another one's shell inherits that one's session variables.) Codex
+    always sends `turn_id`, which Claude Code doesn't; Grok Build adds camelCase copies
+    (`sessionId`); Antigravity sends `conversationId`. Anything else counts as Claude Code."""
+    if "conversationId" in event or "toolCall" in event:
+        return "antigravity"
+    if "sessionId" in event or "toolName" in event:
+        return "grok"
+    if "turn_id" in event:
+        return "codex"
+    return "claude"
+
+
+# Which harness sent the event read_event() last read: emit() writes what that harness accepts.
+_event_harness = "claude"
+
+
 def read_event(stream: Any = None) -> dict:
     """The hook's JSON event from stdin ({} when empty or not JSON), with another harness's
-    shell tool renamed to `Bash` so every hook's `tool_name` check covers it."""
+    shell tool renamed to `Bash` so every hook's `tool_name` check covers it. Also notes which
+    harness sent it, for emit()."""
+    global _event_harness
     try:
         d = json.loads((stream or sys.stdin).read() or "{}")
     except ValueError:
         return {}
     if not isinstance(d, dict):
         return {}
+    _event_harness = event_harness(d)
     alias = SHELL_TOOL_ALIASES.get(d.get("tool_name"))
     if alias:
         d["tool_name"] = alias
     return d
 
 
-def _emit(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj) + "\n")
+# Added to an `ask` turned into a block under Codex. Keep in step with write_guard.py's copy.
+CODEX_ASK = (
+    "Codex can't ask the user from a hook, so roommates blocked this command instead. Don't retry it or "
+    "work around it: show the user the exact command and why it needs their approval. If they agree, they "
+    "can run it themselves by typing `!` and the command in Codex (hooks don't check those)."
+)
+
+
+def for_harness(out: dict, harness_name: str) -> dict:
+    """A hook output in Claude Code's shape, changed into what `harness_name` accepts. Claude
+    Code and Grok Build take it as it is. Codex rejects two PreToolUse forms, and a rejected
+    output lets the original command run, so under Codex:
+      - `ask` becomes `deny`, with CODEX_ASK added: a Codex hook has no way to ask the user, and
+        blocking is the only answer that never runs the command unseen.
+      - a rewrite (`updatedInput` with no decision) gets `permissionDecision: allow`, the only
+        form Codex applies. There that allow only swaps the command in; the new command still
+        goes through Codex's own sandbox and approval check (codex-rs/core/src/tools/registry.rs).
+        In Claude Code the same allow would approve the command outright, so it stays Codex-only."""
+    spec = out.get("hookSpecificOutput")
+    if harness_name != "codex" or not isinstance(spec, dict) or spec.get("hookEventName") != "PreToolUse":
+        return out
+    decision = spec.get("permissionDecision")
+    if decision == "ask":
+        reason = str(spec.get("permissionDecisionReason") or "").strip()
+        spec = {**spec, "permissionDecision": "deny", "permissionDecisionReason": f"{reason}\n{CODEX_ASK}".strip()}
+    elif decision is None and "updatedInput" in spec:
+        spec = {**spec, "permissionDecision": "allow"}
+    else:
+        return out
+    return {**out, "hookSpecificOutput": spec}
+
+
+def emit(obj: dict) -> None:
+    """Write a hook's output, in the form the harness that sent the event accepts."""
+    sys.stdout.write(json.dumps(for_harness(obj, _event_harness)) + "\n")
     sys.stdout.flush()
 
 
 def deny(reason: str, event: str = "PreToolUse") -> None:
     """Block the tool call. The reason goes to Claude, so say what to do instead."""
-    _emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}})
+    emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "deny", "permissionDecisionReason": reason}})
 
 
 def ask(reason: str, event: str = "PreToolUse") -> None:
     """Put the call in front of the human. Only the write guard uses this: an ask stalls an
-    unattended session."""
-    _emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "ask", "permissionDecisionReason": reason}})
+    unattended session. Under Codex it blocks instead (see for_harness())."""
+    emit({"hookSpecificOutput": {"hookEventName": event, "permissionDecision": "ask", "permissionDecisionReason": reason}})
 
 
 def rewrite(tool_input: dict, new_fields: dict, reason: str, context: str | None = None, decision: str | None = None) -> None:
@@ -1155,7 +1209,8 @@ def rewrite(tool_input: dict, new_fields: dict, reason: str, context: str | None
     unchanged fields are copied over. `context` is told to Claude.
 
     With no `decision`, the edited command still goes through the user's own permission rules.
-    `decision="allow"` would approve it outright, which a guard that only edits a flag must not do."""
+    `decision="allow"` would approve it outright, which a guard that only edits a flag must not do.
+    (Under Codex, emit() adds the allow Codex needs, which there doesn't approve anything.)"""
     updated = dict(tool_input)
     updated.update(new_fields)
     out: dict = {"hookEventName": "PreToolUse", "updatedInput": updated}
@@ -1164,12 +1219,12 @@ def rewrite(tool_input: dict, new_fields: dict, reason: str, context: str | None
         out["permissionDecisionReason"] = reason
     if context:
         out["additionalContext"] = context
-    _emit({"hookSpecificOutput": out})
+    emit({"hookSpecificOutput": out})
 
 
 def add_context(text: str, event: str = "UserPromptSubmit") -> None:
     """Add a note to Claude's context (UserPromptSubmit, SessionStart, PreToolUse)."""
-    _emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
+    emit({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
 
 
 def run_hook(name: str, fn: Callable[[dict, dict], None]) -> None:

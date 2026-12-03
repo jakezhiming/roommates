@@ -31,8 +31,32 @@ BY_HAND = "Confirm it by hand."
 ENABLED_LINE = re.compile(r"^[ \t]*(?:write|\\[uU]|[^#\s].*?(?:write|\\[uU])).*\btrue\b", re.M)
 
 
+# Copies of roommates_common.CODEX_ASK and of event_harness()'s Codex test, since this file
+# stands alone. Codex rejects `ask` and then runs the command, so under Codex an ask blocks.
+CODEX_ASK = (
+    "Codex can't ask the user from a hook, so roommates blocked this command instead. Don't retry it or "
+    "work around it: show the user the exact command and why it needs their approval. If they agree, they "
+    "can run it themselves by typing `!` and the command in Codex (hooks don't check those)."
+)
+codex = False
+
+
+def from_codex(event_text: str) -> bool:
+    """Did Codex send this event? Codex always sends `turn_id`; Grok Build, which also may,
+    adds camelCase copies such as `sessionId`; Antigravity sends `conversationId`."""
+    try:
+        event = json.loads(event_text)
+    except ValueError:
+        return False
+    if not isinstance(event, dict):
+        return False
+    return "turn_id" in event and not any(k in event for k in ("sessionId", "toolName", "conversationId", "toolCall"))
+
+
 def ask(reason: str) -> None:
     out = {"hookEventName": "PreToolUse", "permissionDecision": "ask", "permissionDecisionReason": reason}
+    if codex:
+        out.update(permissionDecision="deny", permissionDecisionReason=f"{reason}\n{CODEX_ASK}")
     sys.stdout.write(json.dumps({"hookSpecificOutput": out}) + "\n")
 
 
@@ -55,6 +79,7 @@ def may_be_enabled(text: str) -> bool:
 
 
 def main() -> None:
+    global codex
     off = {x.strip() for x in os.environ.get("ROOMMATES_DISABLE", "").split(",") if x.strip()}
     if "all" in off or NAME in off:
         return
@@ -66,6 +91,7 @@ def main() -> None:
     if not may_be_enabled(text):
         return
     event = sys.stdin.read()
+    codex = from_codex(event)
     try:
         r = subprocess.run(
             [sys.executable, os.path.join(HERE, "write_rules.py")],

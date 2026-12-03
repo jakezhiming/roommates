@@ -6,7 +6,8 @@
           {
             "type": "command",
             "command": "python3 \"${CLAUDE_PLUGIN_ROOT}/hooks/session_end.py\" || true",
-            "timeout": 5
+            "timeout": 5,
+            "statusMessage": "roommates browser: free this session's window"
           }
         ]
       }
