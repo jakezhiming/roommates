@@ -11,6 +11,18 @@ flag is called out under **Changed**.
 
 - guards: the agent-model nudge names the model once. It read "If it really needs the session's
   model (claude-...) (it writes code, …)", with two brackets in a row.
+- dev: `test-pg` works with Postgres 18 images (`postgres:18`, `pgvector/pgvector:pg18`). It
+  mounted tmpfs on `/var/lib/postgresql/data` as well, which 18+ images refuse to start with; it
+  now puts tmpfs where the image declares its data volume. A container that exits while starting
+  now says so instead of "did not become ready within 60s".
+- browser: `.mcp.json` sets a 2-minute call timeout, so a call whose setup hangs on a tab is
+  given up instead of holding the session's later calls.
+
+### Changed
+
+- sessions: `pickup` ends an idle old session's process before stopping anything it started
+  (while it lives, each of its finished background jobs wakes it for a full-price turn), and
+  renames the new session "<old title> (cont.)" where sessions can be renamed.
 
 ## [1.0.0] - 2026-12-03
 
