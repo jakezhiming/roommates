@@ -2,7 +2,8 @@
   "mcpServers": {
     "browser": {
       "type": "http",
-      "url": "http://localhost:${ROOMMATES_BROWSER_MCP_PORT:-18510}/mcp"
+      "url": "http://localhost:${ROOMMATES_BROWSER_MCP_PORT:-18510}/mcp",
+      "timeout": 120000
     }
   }
 }

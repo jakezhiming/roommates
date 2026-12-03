@@ -151,7 +151,11 @@ def test_cdp_helper_exit_codes():
 
 def test_plugin_files_are_valid():
     mcp = json.loads(read(".mcp.json"))
-    assert mcp["mcpServers"]["browser"] == {"type": "http", "url": "http://localhost:${ROOMMATES_BROWSER_MCP_PORT:-18510}/mcp"}
+    assert mcp["mcpServers"]["browser"] == {
+        "type": "http",
+        "url": "http://localhost:${ROOMMATES_BROWSER_MCP_PORT:-18510}/mcp",
+        "timeout": 120000,
+    }
     hooks = json.loads(read("hooks", "hooks.json"))
     cmd = hooks["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
     assert cmd.endswith("|| true") and "session_end.py" in cmd
