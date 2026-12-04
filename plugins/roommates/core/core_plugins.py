@@ -60,7 +60,7 @@ def codex_plugins_root():
 
 
 def codex_install(plugin, market="roommates"):
-    # The newest version of `plugin` in the Codex plugin cache, or None.
+    # The newest version of the plugin in the Codex plugin cache, or None.
     dirs = glob.glob(os.path.join(codex_plugins_root(), "cache", market, plugin, "*", ".claude-plugin", "plugin.json"))
     dirs = [os.path.dirname(os.path.dirname(f)) for f in dirs]
     return max(dirs, key=_vkey).rstrip("/") if dirs else None
