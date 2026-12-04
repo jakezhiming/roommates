@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { promisify } from 'node:util';
 import {
-  INIT_PAGE, LOCK_CLI, PYTHON, browserLock, center, findChromium, fixtureServer, launchChromium, overlayEval, overlayInfo,
+  INIT_PAGE, LOCK_CLI, PYTHON, bounded, browserLock, center, findChromium, fixtureServer, launchChromium, overlayEval, overlayInfo,
   pageForTarget, rawPage, readLease, sleep, tempEnv, waitFor,
 } from './helpers.mjs';
 
@@ -77,9 +77,9 @@ describe('lock, pill and cursor in a real browser', { skip }, () => {
 
   after(async () => {
     human?.close();
-    await agent?.close().catch(() => {});
-    await fx?.close();
-    await chrome?.close();
+    await bounded('disconnecting Playwright', () => agent?.close());
+    await bounded('closing the fixture server', () => fx?.close());
+    await bounded('closing Chromium', () => chrome?.close(), 15000);
     E?.cleanup();
     for (const [k, v] of Object.entries(savedEnv)) {
       if (v === undefined) delete process.env[k];
@@ -330,7 +330,7 @@ describe('windows and leases in a real browser', { skip }, () => {
     E = tempEnv(chrome.port);
   });
   after(async () => {
-    await chrome?.close();
+    await bounded('closing Chromium', () => chrome?.close(), 15000);
     E?.cleanup();
   });
 

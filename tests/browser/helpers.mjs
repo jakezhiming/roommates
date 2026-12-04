@@ -20,6 +20,18 @@ export const PYTHON = process.env.ROOMMATES_TEST_PYTHON || 'python3';
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// One teardown step with a time limit, so a close that never returns can't hang the suite (and CI)
+// for hours. A step that runs over is left behind; a slow one is logged by name either way.
+export async function bounded(what, step, ms = 5000) {
+  const t0 = Date.now();
+  let timer;
+  const over = new Promise((r) => { timer = setTimeout(() => r(true), ms); });
+  const timedOut = await Promise.race([Promise.resolve().then(step).then(() => false, () => false), over]);
+  clearTimeout(timer);
+  if (timedOut) console.error(`teardown: ${what} still not done after ${ms} ms, moving on`);
+  else if (Date.now() - t0 > 1000) console.error(`teardown: ${what} took ${Date.now() - t0} ms`);
+}
+
 // The isolated world init-page.js runs the overlay in (page scripts can't reach it; tests can).
 export const WORLD = 'roommates-overlay';
 
@@ -101,7 +113,7 @@ export async function launchChromium(exe, extraArgs = []) {
         try {
           const { webSocketDebuggerUrl } = await (await fetch(`${url}/json/version`, { signal: AbortSignal.timeout(2000) })).json();
           const ws = new WebSocket(webSocketDebuggerUrl);
-          await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; });
+          await new Promise((ok, fail) => { ws.onopen = ok; ws.onerror = fail; setTimeout(fail, 2000); });
           ws.send(JSON.stringify({ id: 1, method: 'Browser.close' }));
         } catch {}
         await Promise.race([exited, sleep(5000)]);
@@ -168,7 +180,11 @@ export async function fixtureServer() {
     res.end(readFileSync(file));
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => server.close(r)) };
+  return {
+    url: `http://127.0.0.1:${server.address().port}`,
+    // close() alone waits for every open connection, and Chromium keeps (or pre-opens) some.
+    close: () => new Promise((r) => { server.close(r); server.closeAllConnections(); }),
+  };
 }
 
 // A raw CDP client on one page target: the "human". Its input goes through Input.* directly,
