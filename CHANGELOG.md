@@ -25,6 +25,13 @@ flag is called out under **Changed**.
   That is the normal state between uses (the browser skill runs `browser-up` when a session needs
   it), so a healthy machine always showed one warning. It still warns when there is no Chrome to
   start.
+- memory: `stop-idle-sessions` no longer stops the same chat over and over when the Claude
+  desktop app reopens it. The app restarts the process of a chat open in a tab or split, often
+  minutes after it was stopped, so each stop freed its memory only until the restart. A session
+  it stopped before that came back with no new message is now kept, with one log line saying to
+  close it in the app and how much memory that frees; `--dry-run` shows the same reason. Under
+  memory pressure (`--pressure-gb`, mem-watch) it is still stopped. Stops are remembered for 7
+  days in `~/.local/state/roommates/memory/stopped-sessions.json`.
 
 ### Fixed
 
