@@ -48,7 +48,7 @@ shutil = _LazyModule("shutil")
 subprocess = _LazyModule("subprocess")
 tempfile = _LazyModule("tempfile")
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 # ---------------------------------------------------------------------------------------------
 # Paths

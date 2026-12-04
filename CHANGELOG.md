@@ -7,6 +7,8 @@ flag is called out under **Changed**.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-04
+
 ### Added
 
 - core: `roommates link` also finds plugins installed only by Codex CLI
@@ -189,7 +191,8 @@ The first release: a marketplace of seven Claude Code plugins.
 - `scripts/record-demo/`, which records the README's GIF and screenshots in a container.
 - Benchmarks in `bench/` for every number in the docs.
 
-[Unreleased]: https://github.com/jakezhiming/roommates/compare/v1.1.0...main
+[Unreleased]: https://github.com/jakezhiming/roommates/compare/v1.2.0...main
+[1.2.0]: https://github.com/jakezhiming/roommates/releases/tag/v1.2.0
 [1.1.0]: https://github.com/jakezhiming/roommates/releases/tag/v1.1.0
 [1.0.1]: https://github.com/jakezhiming/roommates/releases/tag/v1.0.1
 [1.0.0]: https://github.com/jakezhiming/roommates/releases/tag/v1.0.0

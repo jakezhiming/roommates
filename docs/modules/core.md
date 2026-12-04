@@ -59,11 +59,11 @@ Then the checks only the core can make:
 
 ```
 $ roommates doctor
-roommates 1.1.0 on linux (Linux 6.8.0, Python 3.12.3)
+roommates 1.2.0 on linux (Linux 6.8.0, Python 3.12.3)
 Claude Code: 2.1.0 (Claude Code)
 config: ~/.config/roommates/config.toml parses
 
-roommates  1.1.0, installed: ~/.claude/plugins/cache/roommates/roommates/1.1.0
+roommates  1.2.0, installed: ~/.claude/plugins/cache/roommates/roommates/1.2.0
   ok python: 3.12.3
   ok python3: /usr/bin/python3
   ok config: ~/.config/roommates/config.toml
