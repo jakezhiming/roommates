@@ -13,6 +13,7 @@ Terms used below:
 
 from __future__ import annotations
 
+import datetime
 import glob
 import json
 import os
@@ -322,6 +323,82 @@ def newest_transcript_mtime(session_id: str, base: str | None = None) -> float |
     return max(times) if times else None
 
 
+def _iso_epoch(ts: Any) -> float | None:
+    if not isinstance(ts, str):
+        return None
+    try:
+        d = datetime.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=datetime.timezone.utc)
+    return d.timestamp()
+
+
+def newest_turn_time(session_id: str, base: str | None = None, max_bytes: int = 16 << 20) -> float | None:
+    """When the session last had a turn: the newest top-level `timestamp` in its transcript.
+    The mtime can't tell: Claude Code also writes untimestamped bookkeeping records (title,
+    cost, mode) when its process stops and when it starts again, with no turn in between.
+    Reads from the end, a growing window at a time; None when there is no transcript or no
+    timestamp in the last `max_bytes`."""
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        return None
+    best = None
+    for f in glob.glob(os.path.join(base or claude_dir(), "projects", "*", session_id + ".jsonl")):
+        window, times = 256 << 10, []
+        try:
+            with open(f, "rb") as fh:
+                size = fh.seek(0, os.SEEK_END)
+                while True:
+                    fh.seek(max(0, size - window))
+                    lines = fh.read(window).splitlines()
+                    if window < size:
+                        lines = lines[1:]  # the first line is cut
+                    for line in lines:
+                        if b'"timestamp"' not in line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        t = _iso_epoch(rec.get("timestamp")) if isinstance(rec, dict) else None
+                        if t is not None:
+                            times.append(t)
+                    if times or window >= min(size, max_bytes):
+                        break
+                    window *= 4
+        except OSError:
+            continue
+        if times:
+            best = max(best or 0.0, max(times))
+    return best
+
+
+# How long a stop is remembered, to spot a session reopened with no new turn since.
+STOP_MEMORY_DAYS = 7
+
+
+def split_reopened(candidates: list, entries: list, procs: dict, stopped: dict, turn_time: Callable[[str], Any]) -> tuple:
+    """(candidates left, reopened): reopened is [(pid, label, session id, stop record)] for
+    sessions this command stopped before that have had no turn since, now in a new process.
+    The Claude desktop app restarts the process of a chat that is open in a tab or split, so
+    stopping it again frees its memory only until the next restart. A stop record for this same
+    process (pid and start time) means the stop didn't take: that one stays a candidate."""
+    by_pid = {e["pid"]: e for e in entries}
+    left, reopened = [], []
+    for cand in candidates:
+        pid = cand[1]
+        sid = by_pid.get(pid, {}).get("sessionId") or ""
+        rec = stopped.get(sid)
+        if rec and not (rec.get("pid") == pid and str(rec.get("start")) == str(start_token(pid, procs))):
+            last = turn_time(sid)
+            if last is not None and last <= float(rec.get("at", 0)):
+                reopened.append((pid, cand[2], sid, rec))
+                continue
+        left.append(cand)
+    return left, reopened
+
+
 def select_idle_sessions(
     entries: list,
     procs: dict,
@@ -415,6 +492,24 @@ class World:
     def transcript_mtime(self, session_id: str) -> float | None:
         return newest_transcript_mtime(session_id)
 
+    def turn_time(self, session_id: str) -> float | None:
+        return newest_turn_time(session_id)
+
+    def stops_path(self) -> str:
+        return os.path.join(rc.state_dir("memory"), "stopped-sessions.json")
+
+    def load_stops(self) -> dict:
+        """session id -> {at, pid, start, name}: the sessions stop_idle stopped, see split_reopened."""
+        try:
+            with open(self.stops_path(), encoding="utf-8") as fh:
+                d = json.load(fh)
+            return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def save_stops(self, stops: dict) -> None:
+        rc.atomic_write(self.stops_path(), json.dumps(stops))
+
     def now(self) -> float:
         return time.time()
 
@@ -438,7 +533,10 @@ def headroom_gb(mem: dict) -> float:
 
 def stop_idle(world: World, idle_minutes: float, pressure_gb: float | None = None, dry_run: bool = False) -> tuple:
     """Stop idle sessions. Returns (report lines, [(pid, label, why)] stopped or to stop).
-    With `pressure_gb`, act only while headroom is under it, longest idle first."""
+    With `pressure_gb`, act only while headroom is under it, longest idle first.
+    Without it, a session reopened with no new turn since its last stop is kept (split_reopened):
+    stopping it again would only free its memory until the app restarts it. Under pressure it
+    goes like any other, since then the memory matters more than the churn."""
     import signal
 
     mem = world.memory()
@@ -446,13 +544,32 @@ def stop_idle(world: World, idle_minutes: float, pressure_gb: float | None = Non
     if pressure_gb is not None and head >= pressure_gb:
         return [f"headroom {head:.1f} GB is not under {pressure_gb:.1f} GB: nothing to do"], []
     procs = world.procs()
+    now = world.now()
+    entries = world.registry()
     self_pids = set(ancestors(world.pid, procs))
-    candidates, kept = select_idle_sessions(
-        world.registry(), procs, world.now(), idle_minutes * 60, self_pids, world.session_id, world.transcript_mtime
-    )
+    candidates, kept = select_idle_sessions(entries, procs, now, idle_minutes * 60, self_pids, world.session_id, world.transcript_mtime)
+    loaded = world.load_stops()
+    forget = now - STOP_MEMORY_DAYS * 86400
+    stopped = {sid: r for sid, r in loaded.items() if isinstance(r.get("at"), (int, float)) and r["at"] >= forget}
+    changed = len(stopped) != len(loaded)  # old stops dropped
+    if pressure_gb is None:
+        candidates, reopened = split_reopened(candidates, entries, procs, stopped, world.turn_time)
+        for pid, label, _, rec in reopened:
+            at = time.strftime("%Y-%m-%d %H:%M", time.localtime(rec["at"]))
+            line = (
+                f"keep {label}: reopened with no new turn since it was stopped at {at}; "
+                f"close it in the app to free ~{tree_rss(pid, procs) // (1 << 20)} MB"
+            )
+            kept.append(line)
+            noted = f"{pid}:{start_token(pid, procs)}"
+            if not dry_run and rec.get("noted") != noted:  # log once per reopened process
+                world.log("stop-idle-sessions", line)
+                rec["noted"] = noted
+                changed = True
     stops, more_kept = plan_stops(candidates, procs, head if pressure_gb is not None else None, pressure_gb)
     lines = kept + more_kept
     done = []
+    sid_of = {e["pid"]: e.get("sessionId") for e in entries}
     for pid, label, why in stops:
         if dry_run:
             lines.append(f"would stop {label}: {why}")
@@ -469,4 +586,9 @@ def stop_idle(world: World, idle_minutes: float, pressure_gb: float | None = Non
         lines.append(f"stop {label}: {why}")
         world.log("stop-idle-sessions", f"stopped {label}: {why}")
         done.append((pid, label, why))
+        if sid_of.get(pid):
+            stopped[sid_of[pid]] = {"at": now, "pid": pid, "start": start_token(pid, procs), "name": label}
+            changed = True
+    if changed and not dry_run:
+        world.save_stops(stopped)
     return lines, done

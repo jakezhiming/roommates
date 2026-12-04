@@ -238,7 +238,8 @@ when all of these hold:
 - its status is `idle`, and has been for longer than `--idle` minutes (`idle_minutes`, 60);
 - its transcript hasn't been written for that long either;
 - no Bash tool shell runs under it (a foreground command, a background task, a monitor);
-- it isn't the session running the command.
+- it isn't the session running the command;
+- it isn't a session it stopped before that came back with no new turn (below).
 
 The chat stays in your history: resuming it starts a new process, a few seconds slower than a
 live one. One blind spot: a wake-up scheduled inside a session (a loop, a session cron) is
@@ -253,6 +254,25 @@ stop-idle-sessions --idle 10 --pressure-gb 4  only while headroom < 4 GB, until 
 
 The timer runs it every 30 minutes. Each stop is logged to
 `~/.cache/roommates/stop-idle-sessions.log`. `CLAUDE_CONFIG_DIR` is honoured.
+
+**Sessions the app reopens.** The Claude desktop app restarts the process of a chat that is open
+in a tab or split, often minutes after it was stopped, with no new message. Stopping it again
+frees its memory only until the next restart, so the same chats came back in the log every half
+hour. So each stop is remembered (session id and time, for 7 days, in
+`~/.local/state/roommates/memory/stopped-sessions.json`), and a session that was stopped before,
+now runs in a new process, and has had no turn since is kept:
+
+```
+keep 221698 'Fix the checkout totals': reopened with no new turn since it was stopped at 2026-12-04 10:44; close it in the app to free ~380 MB
+```
+
+The log gets that line once per reopened process, not every run; `--dry-run` always shows it.
+"No turn since" means no transcript record with a `timestamp` newer than the stop. The
+transcript's modification time can't tell: Claude Code writes untimestamped bookkeeping records
+(title, cost, mode) into it when its process stops and again when it starts. If there is no
+transcript to read, the session is stopped as before. Under memory pressure (`--pressure-gb`, and
+mem-watch's `reap_gb` path) a reopened session is stopped like any other, since then the memory
+matters more than the churn. A chat you write in again is a normal session from then on.
 
 ## earlyoom (Linux and WSL2, optional)
 
