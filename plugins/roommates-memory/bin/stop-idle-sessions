@@ -15,6 +15,12 @@ A session is stopped (SIGTERM to its Claude Code process) only when all of these
   - its transcript hasn't been written for that long either
   - no Bash tool shell runs under it (a foreground command, a background task, a monitor)
   - it isn't the session running this command
+  - it isn't a session this command stopped before that was reopened with no new turn since
+    (the Claude desktop app restarts the process of a chat open in a tab or split, so a second
+    stop frees its memory only until the next restart). It is kept, with one log line per
+    reopened process saying how much closing it in the app would free. Under --pressure-gb it
+    is stopped like any other.
+    Stops are remembered for 7 days in ~/.local/state/roommates/memory/stopped-sessions.json.
 Scheduled wake-ups that live only inside a session (a /loop, a cron the session holds) are
 invisible from outside: an idle session waiting on one gets stopped too.
 

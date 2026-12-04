@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime
 import json
 import signal
+import subprocess
 
 import memcore
 import pytest
@@ -126,7 +128,9 @@ class FakeWorld(mw.Watch):
         self.clock = Clock(NOW)
         self.pid, self.session_id = pid, session_id
         self.killed, self.notes, self.logs, self.oom = [], [], [], []
+        self.containers, self.inspected = {}, []
         self.state = {}
+        self.turns = {}
 
     def memory(self):
         return self.mem
@@ -139,6 +143,9 @@ class FakeWorld(mw.Watch):
 
     def transcript_mtime(self, sid):
         return self.transcripts.get(sid)
+
+    def turn_time(self, sid):
+        return self.turns.get(sid)
 
     def now(self):
         return self.clock.now()
@@ -160,6 +167,10 @@ class FakeWorld(mw.Watch):
 
     def oom_events(self, since):
         return self.oom
+
+    def test_pg_container(self, engine, cid):
+        self.inspected.append((engine, cid))
+        return self.containers.get(cid, "")
 
     def load_state(self):
         return dict(self.state)
@@ -279,6 +290,129 @@ def test_stop_idle_cli_bad_args(argv):
     assert e.value.code == 2
 
 
+# --- sessions the app reopens -------------------------------------------------------------------
+
+
+def iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def test_newest_turn_time(isolated):
+    proj = isolated / "claude" / "projects" / "-demo"
+    proj.mkdir(parents=True)
+    recs = [
+        {"type": "user", "timestamp": iso(NOW - 7200)},
+        {"type": "assistant", "timestamp": iso(NOW - 3600), "message": {"content": [{"timestamp": iso(NOW)}]}},
+        {"type": "custom-title", "customTitle": "demo"},  # bookkeeping: no timestamp
+        {"type": "user", "message": {"timestamp": iso(NOW)}},  # nested only: not a turn time
+        {"type": "cost-state", "totalCostUSD": 1.0},
+    ]
+    (proj / "s1.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs) + "{cut")
+    assert memcore.newest_turn_time("s1") == pytest.approx(NOW - 3600, abs=0.01)
+    # the turn sits before a bookkeeping tail bigger than the first window: the window grows
+    big = json.dumps({"type": "api-request-blob", "data": "x" * (400 << 10)})
+    (proj / "s2.jsonl").write_text(json.dumps({"type": "user", "timestamp": "2026-12-03T07:27:00"}) + "\n" + big + "\n")
+    assert memcore.newest_turn_time("s2") == datetime.datetime(2026, 12, 3, 7, 27, tzinfo=datetime.timezone.utc).timestamp()
+    assert memcore.newest_turn_time("s2", max_bytes=1 << 10) is None  # gave up before reaching it
+    (proj / "s3.jsonl").write_text('{"type": "mode"}\n{"timestamp": "not a time"}\n')
+    assert memcore.newest_turn_time("s3") is None
+    assert memcore.newest_turn_time("missing") is None and memcore.newest_turn_time("../x") is None
+
+
+def reopen(w, pid, start="9"):
+    """The app restarts session `pid`'s process: same pid and session, a new start time."""
+    w.table[pid] = proc(1, "claude", sid=pid, start=start, rss_gb=0.4)
+    for e in w.entries:
+        if e["pid"] == pid:
+            e["procStart"] = start
+
+
+def stopped_then_reopened():
+    """511 is stopped at NOW, then the app reopens it 30 min later; it idles 2 h more."""
+    w = world_for_sessions()
+    w.turns = {"s511": NOW - 3 * 3600}  # its last turn, before the stop
+    memcore.stop_idle(w, 60)
+    assert 511 in [p for p, _ in w.killed]
+    assert w.load_stops()["s511"]["at"] == NOW and w.load_stops()["s511"]["start"] == "1"
+    reopen(w, 511)
+    w.clock.t = NOW + 3 * 3600
+    w.killed, w.logs = [], []
+    return w
+
+
+def test_reopened_session_is_kept_and_logged_once():
+    w = stopped_then_reopened()
+    lines, stopped = memcore.stop_idle(w, 60)
+    assert 511 not in [p for p, _, _ in stopped] and 511 not in [p for p, _ in w.killed] and w.killed
+    want = "keep 511 'demo 511': reopened with no new turn since it was stopped at "
+    keep = [ln for ln in lines if ln.startswith(want)]
+    assert len(keep) == 1 and keep[0].endswith("; close it in the app to free ~409 MB")
+    assert [m for _, m in w.logs if m.startswith(want)] == keep
+    w.logs = []
+    lines, _ = memcore.stop_idle(w, 60)  # the next run: still kept, not logged again
+    assert any(ln.startswith(want) for ln in lines) and not any(m.startswith(want) for _, m in w.logs)
+    reopen(w, 511, start="10")  # reopened once more: one new log line
+    memcore.stop_idle(w, 60)
+    assert len([m for _, m in w.logs if m.startswith(want)]) == 1
+
+
+def test_reopened_session_dry_run_shows_reason_and_writes_nothing(capsys):
+    w = stopped_then_reopened()
+    before = w.load_stops()
+    assert sis.main(["--dry-run"], world=w) == 0
+    out = capsys.readouterr().out
+    assert "keep 511 'demo 511': reopened with no new turn since" in out and "would stop 511" not in out
+    assert w.killed == [] and w.logs == [] and w.load_stops() == before
+
+
+def test_reopened_session_with_a_new_turn_is_stopped():
+    w = stopped_then_reopened()
+    w.turns["s511"] = NOW + 600  # you wrote in it after the stop
+    _, stopped = memcore.stop_idle(w, 60)
+    assert 511 in [p for p, _, _ in stopped]
+    assert w.load_stops()["s511"]["at"] == NOW + 3 * 3600 and w.load_stops()["s511"]["start"] == "9"
+
+
+def test_stop_that_did_not_take_is_retried():
+    w = stopped_then_reopened()
+    reopen(w, 511, start="1")  # the very process that was signalled is still there
+    _, stopped = memcore.stop_idle(w, 60)
+    assert 511 in [p for p, _, _ in stopped]
+
+
+def test_reopened_session_without_transcript_is_stopped():
+    w = stopped_then_reopened()
+    w.turns = {}  # can't tell whether there was a turn: today's behaviour
+    _, stopped = memcore.stop_idle(w, 60)
+    assert 511 in [p for p, _, _ in stopped]
+
+
+def test_reopened_session_is_stopped_under_pressure():
+    w = stopped_then_reopened()
+    w.mem = mem(0.5)
+    lines, stopped = memcore.stop_idle(w, 60, pressure_gb=2.0)
+    assert [p for p, _, _ in stopped][0] == 511 and not any("reopened" in ln for ln in lines)
+
+
+def test_old_stops_are_forgotten():
+    w = stopped_then_reopened()
+    w.save_stops({**w.load_stops(), "gone": {"at": NOW - 30 * 86400}, "bad": {"at": "x"}})
+    w.clock.t = NOW + (memcore.STOP_MEMORY_DAYS + 1) * 86400
+    _, stopped = memcore.stop_idle(w, 60)
+    assert 511 in [p for p, _, _ in stopped]  # its stop was too long ago to count
+    assert "gone" not in w.load_stops() and "bad" not in w.load_stops()
+
+
+def test_stops_file_roundtrip(isolated):
+    w = memcore.World({})
+    assert w.load_stops() == {}
+    w.save_stops({"s1": {"at": 1.0}, "junk": 3})
+    assert w.load_stops() == {"s1": {"at": 1.0}} and str(isolated) in w.stops_path()
+    with open(w.stops_path(), "w") as fh:
+        fh.write("[broken")
+    assert w.load_stops() == {}
+
+
 # --- mem-watch ------------------------------------------------------------------------------------
 
 
@@ -373,6 +507,49 @@ def test_oom_events_notify():
     lines = mw.check(w)
     assert lines == ["OOM kill since last check: Out of memory: Killed process 4242 (node) total-vm:1kB"]
     assert w.notes[0][0] == "Memory: a process was OOM-killed"
+
+
+def test_oom_in_a_test_pg_container_names_it():
+    pg, other = "3" * 64, "9" * 64
+    memcg = "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),oom_memcg=/system.slice/docker-{}.scope,task=postgres,pid=1"
+    w = watch_world(10.0)
+    w.containers = {pg: "roommates-test-pg-4f2a91c0"}
+    w.oom = [
+        memcg.format(pg),
+        "Memory cgroup out of memory: Killed process 1 (postgres)",
+        memcg.format(pg),
+        f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/machine.slice/libpod-{other}.scope,task=node",
+    ]
+    lines = mw.check(w)
+    assert w.inspected == [("docker", pg), ("podman", other)]  # once per container
+    assert lines[0].startswith("OOM kill since last check (test-pg container roommates-test-pg-4f2a91c0): oom-kill:")
+    assert lines[1].startswith("OOM kill since last check: Memory cgroup") and lines[3].startswith("OOM kill since last check: oom-kill")
+    title, body = w.notes[0]
+    assert body.startswith("test-pg database roommates-test-pg-4f2a91c0 outgrew its memory cap: raise [dev.test_pg] memory.")
+
+
+def test_oom_without_a_container_inspects_nothing():
+    w = watch_world(10.0)
+    w.oom = ["oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/user.slice/user-1000.slice,task=node"]
+    mw.check(w)
+    assert w.inspected == [] and not w.notes[0][1].startswith("test-pg")
+
+
+def test_test_pg_container_reads_the_label(monkeypatch):
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, out[argv[-1]], "")
+
+    out = {"a": "1 /roommates-test-pg-x\n", "b": "<no value> /immich_postgres\n", "c": ""}
+    monkeypatch.setattr(mw.subprocess, "run", run)
+    monkeypatch.setattr(mw.rc, "which", lambda n: "/usr/bin/" + n)
+    w = mw.Watch({})
+    assert [w.test_pg_container("docker", c) for c in "abc"] == ["roommates-test-pg-x", "", ""]
+    assert calls[0][:3] == ["/usr/bin/docker", "inspect", "-f"]
+    monkeypatch.setattr(mw.rc, "which", lambda n: None)
+    assert w.test_pg_container("podman", "a") == ""
 
 
 def test_oom_events_parsing():

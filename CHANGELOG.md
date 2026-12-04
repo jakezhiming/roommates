@@ -18,6 +18,15 @@ flag is called out under **Changed**.
   the sandbox (an approval prompt, or a Codex rule; both checked live), and the Codex uninstall
   commands. See
   [docs/harnesses.md](docs/harnesses.md).
+- dev: `test-pg` says when a test database outgrew its memory cap. The kernel then kills a
+  postgres process, every open connection drops and the session sees "server closed the
+  connection unexpectedly", which looks like a bug in its own code. `test-pg ls` shows how many
+  times it happened per container (`oom_kills` in `--json`), and `test-pg dsn` and a `test-pg
+  start` that reuses the container warn on stderr with the cap and how to raise it. A project can
+  set its own cap with `[test_pg] memory` in `.roommates.toml`.
+- memory: when an OOM kill happens inside a test-pg container, mem-watch's log line and
+  notification name the container, so it reads as "this test database is too big for its cap",
+  not "the machine ran out of memory".
 - sessions: worktrees the sweep keeps because of uncommitted changes no longer sit there
   unnoticed. Each one's line says when that work was last touched, and past
   `[sessions] stale_dirty_days` (default 3; 0 turns it off) it is called stale and
@@ -25,6 +34,24 @@ flag is called out under **Changed**.
   roommates still never removes uncommitted work. The sweep log no longer repeats the same
   "keep … uncommitted changes" line every 30 minutes: a kept worktree is logged when it first
   shows up and when its reason changes; removals and errors are still logged every run.
+
+### Changed
+
+- dev: `test-pg` starts Postgres with `max_wal_size=128MB` (and `min_wal_size=32MB`). The WAL
+  sits in the same RAM-backed data directory as the data, and Postgres' default let it grow to
+  about the size of the data, so a 1 GB container was killed at about 0.85 GB of test data; it
+  now holds about twice that. New containers only: `test-pg stop` and start again.
+- browser: `roommates doctor` no longer warns just because the dedicated Chrome isn't running.
+  That is the normal state between uses (the browser skill runs `browser-up` when a session needs
+  it), so a healthy machine always showed one warning. It still warns when there is no Chrome to
+  start.
+- memory: `stop-idle-sessions` no longer stops the same chat over and over when the Claude
+  desktop app reopens it. The app restarts the process of a chat open in a tab or split, often
+  minutes after it was stopped, so each stop freed its memory only until the restart. A session
+  it stopped before that came back with no new message is now kept, with one log line saying to
+  close it in the app and how much memory that frees; `--dry-run` shows the same reason. Under
+  memory pressure (`--pressure-gb`, mem-watch) it is still stopped. Stops are remembered for 7
+  days in `~/.local/state/roommates/memory/stopped-sessions.json`.
 
 ### Fixed
 
