@@ -20,5 +20,10 @@ move_skip_ignored = ["node_modules", ".venv", "venv", "__pycache__", ".pytest_ca
 # Minutes with no change (files, index, HEAD) before the sweep may remove a worktree.
 sweep_min_age_minutes = 60
 
+# Days before a worktree's uncommitted changes, untouched, count as stale. The sweep never removes
+# uncommitted work; past this it says "stale" and `roommates doctor` warns, so you look at it.
+# 3 clears a weekend away. 0 turns the warning off.
+stale_dirty_days = 3
+
 # Size budget for a session digest's body, in characters (about 4 characters per token).
 digest_max_chars = 24000

@@ -18,6 +18,13 @@ flag is called out under **Changed**.
   the sandbox (an approval prompt, or a Codex rule; both checked live), and the Codex uninstall
   commands. See
   [docs/harnesses.md](docs/harnesses.md).
+- sessions: worktrees the sweep keeps because of uncommitted changes no longer sit there
+  unnoticed. Each one's line says when that work was last touched, and past
+  `[sessions] stale_dirty_days` (default 3; 0 turns it off) it is called stale and
+  `roommates doctor` warns, naming each worktree with its dirty path count and age.
+  roommates still never removes uncommitted work. The sweep log no longer repeats the same
+  "keep … uncommitted changes" line every 30 minutes: a kept worktree is logged when it first
+  shows up and when its reason changes; removals and errors are still logged every run.
 
 ### Fixed
 

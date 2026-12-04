@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(HERE, "lib"))
@@ -19,6 +20,8 @@ import roommates_common as rc  # noqa: E402
 TIMER = "roommates-worktree-sweep"  # the systemd unit name
 LAUNCHD_LABEL = "dev.roommates.worktree-sweep"  # the label the core plugin gives its launchd agent
 MIN_GIT = (2, 17)  # `git worktree remove`
+STALE_BUDGET = 4.0  # seconds for the stale-worktree check; `roommates doctor` stops a doctor at 10
+STALE_LISTED = 8  # stale worktrees named on the line; worktree-sweep --dry-run lists them all
 
 
 def _load_bin(name: str):
@@ -72,6 +75,7 @@ def check_config(cfg: dict) -> list:
             "a path inside the repo",
         ),
         "sweep_min_age_minutes": (lambda v: is_num(v) and v >= 0, "a number of minutes, 0 or more"),
+        "stale_dirty_days": (lambda v: is_num(v) and v >= 0, "a number of days, 0 or more (0: off)"),
         "digest_max_chars": (lambda v: isinstance(v, int) and not isinstance(v, bool) and v >= 2000, "a whole number, 2000 or more"),
         "move_skip_ignored": (
             lambda v: isinstance(v, list) and all(isinstance(x, str) and x and "/" not in x for x in v),
@@ -95,6 +99,38 @@ def check_roots(cfg: dict) -> tuple:
     if missing:
         return "warn", "worktree-roots", f"not a directory: {', '.join(missing)}"
     return "ok", "worktree-roots", ", ".join(roots)
+
+
+def check_stale(cfg: dict, budget: float = STALE_BUDGET) -> tuple:
+    """Worktrees in scope of the sweep whose uncommitted changes nobody touched for
+    `stale_dirty_days`: the sweep keeps them forever, so someone has to look."""
+    ws = _load_bin("worktree-sweep")
+    try:
+        roots, globs, _, days = ws.settings(cfg)
+    except ValueError:
+        return "ok", "stale-worktrees", "not checked: fix [sessions] first"
+    if not days:
+        return "ok", "stale-worktrees", "off ([sessions] stale_dirty_days = 0)"
+    if not roots:
+        return "ok", "stale-worktrees", "not checked: worktree_roots is empty"
+    if not rc.which("git"):
+        return "ok", "stale-worktrees", "not checked: git not found"
+    try:
+        found, checked, total = ws.stale_worktrees(ws.find_repos(roots), globs, days, deadline=time.monotonic() + budget)
+    except Exception as e:  # a doctor reports, it doesn't crash
+        return "warn", "stale-worktrees", f"couldn't check: {type(e).__name__}: {e}"
+    partial = f" (checked {checked} of {total} in {budget:g} s; worktree-sweep --dry-run checks all)" if checked < total else ""
+    if not found:
+        return "ok", "stale-worktrees", f"none with uncommitted changes untouched for {days:g}+ days among {checked} worktree(s){partial}"
+    found.sort(key=lambda f: -f[2])
+    shown = ", ".join(f"{rc.contract_home(p)} ({n} paths, {ws.fmt_age(age)})" for p, n, age in found[:STALE_LISTED])
+    more = f" and {len(found) - STALE_LISTED} more" if len(found) > STALE_LISTED else ""
+    return (
+        "warn",
+        "stale-worktrees",
+        f"uncommitted changes untouched for {days:g}+ days in {shown}{more}{partial}. "
+        "The sweep never removes uncommitted work: look at each, then commit it or remove the worktree yourself",
+    )
 
 
 def check_clipboard() -> tuple:
@@ -138,7 +174,7 @@ def main() -> int:
     except rc.TomlError as e:
         cfg = {}
         results = [check_python(), check_git(), ("fail", "config", f"{rc.config_path()}: {e}")]
-    results += [check_roots(cfg), check_clipboard(), check_transcripts(), check_timer()]
+    results += [check_roots(cfg), check_stale(cfg), check_clipboard(), check_transcripts(), check_timer()]
     for level, name, detail in results:
         print(f"{level} {name}: {detail}")
     return 1 if any(r[0] == "fail" for r in results) else 0
