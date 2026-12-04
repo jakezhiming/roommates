@@ -32,11 +32,13 @@ worktree_roots = []                       # where your repos live; the sweep doe
 worktree_dir = ".claude/worktrees"        # where worktree-move creates worktrees, per repo
 worktree_globs = [".claude/worktrees/*"]  # which worktrees the sweep may remove
 sweep_min_age_minutes = 60
+stale_dirty_days = 3                      # uncommitted work untouched this long is called stale; 0: off
 digest_max_chars = 24000                  # about 6k tokens
 ```
 
 `python3 doctor.py` in the plugin folder (or `roommates doctor`) checks Python, git, the config,
-a clipboard tool, that transcripts are where it expects, and the sweep timer.
+stale worktrees (below), a clipboard tool, that transcripts are where it expects, and the sweep
+timer.
 
 ## session-digest
 
@@ -151,7 +153,8 @@ Then it unlinks the `node_modules` symlinks, runs `git worktree remove` (never `
 $ worktree-sweep --dry-run
 would remove demo-app/.claude/worktrees/search-page (and unlink 1 node_modules symlink(s))
 keep demo-app/.claude/worktrees/checkout-fix: HEAD is not on any remote branch (unpushed commits)
-keep demo-app/.claude/worktrees/cart-refactor: uncommitted changes (3 paths)
+keep demo-app/.claude/worktrees/cart-refactor: uncommitted changes (3 paths, last touched 5 h ago)
+keep demo-app/.claude/worktrees/price-alerts: uncommitted changes (8 paths, last touched 4 days ago); stale (over 3 days): look at it, then commit it or remove it yourself
 keep demo-app/.claude/worktrees/api-retry: live session 'demo: api retries' mentions it
 keep demo-app/.claude/worktrees/onboarding: changed 12 min ago (quiet period 60 min)
 ```
@@ -164,9 +167,37 @@ gone is pruned from git's list.
 Ignored files (build output, a copied `.env`) go with the worktree, exactly as with a plain
 `git worktree remove`. If a worktree holds an ignored file you can't recreate, lock it.
 
+### Stale uncommitted work
+
+**The gotcha.** A session that crashes or is closed halfway leaves uncommitted changes in its
+worktree. The sweep rightly keeps it, every run, and nobody is told: the work sits there until
+someone happens to look under `.claude/worktrees/`.
+
+So a kept worktree's line says when its uncommitted changes were last touched: the newest
+modification time among the paths `git status` lists, the files inside an untracked folder
+included (at most 2000 looked at). A deleted file counts its folder, whose time the deletion set.
+The git index and ignored files don't count: `git status` or an editor refreshes the index, and
+a dev server writes build output, without anyone touching the work. Past `stale_dirty_days`
+(default 3, so a weekend away doesn't trip it) the line says "stale", and `roommates doctor`
+warns:
+
+```
+warn stale-worktrees: uncommitted changes untouched for 3+ days in ~/code/demo-app/.claude/worktrees/price-alerts (8 paths, 4 days). The sweep never removes uncommitted work: look at each, then commit it or remove the worktree yourself
+```
+
+Locked worktrees are left out of the warning, since someone chose to keep them. The doctor's
+check stops after 4 seconds and says how many worktrees it got through; `worktree-sweep
+--dry-run` checks them all. Set `stale_dirty_days = 0` to turn the warning off.
+
+### The timer and its log
+
 The timer runs it every 30 minutes once you install it (`roommates services install worktree-sweep`);
-the log is `~/.cache/roommates/worktree-sweep.log`. To turn it off, uninstall the service or
-empty `worktree_roots`.
+the log is `~/.cache/roommates/worktree-sweep.log`. Removals and errors are logged every time. A
+worktree kept for a reason that lasts until someone acts (uncommitted changes, unpushed commits,
+locked) is logged once, then again only when the reason changes: another dirty path count, or
+crossing into stale. The last run's reasons are in
+`~/.local/state/roommates/sessions/worktree-sweep-kept.json`. To turn the timer off, uninstall
+the service or empty `worktree_roots`.
 
 ## worktree-move, to-worktree and to-checkout
 
@@ -225,6 +256,9 @@ from the rebuildable directories it lists as left behind); `--keep-worktree` ski
   uses `ps` and `lsof` and keeps every worktree if those fail; `pbcopy` is untested; the timer's
   launchd label (`dev.roommates.worktree-sweep`, which `doctor` looks for) has never been loaded
   on a real Mac.
+- The age of uncommitted work comes from file modification times. A tool that keeps old times
+  when it writes (`cp -p`, `rsync -t`, unpacking an archive) makes work look older than it is, so
+  a fresh copy like that can be called stale. Only checked on Linux (WSL2) filesystems.
 - `clip.exe` is given UTF-16 with a byte order mark so non-ASCII text survives; the tests check
   what is sent to a fake `clip.exe`, not what lands on a real Windows clipboard.
 - The transcript format is Claude Code's internal format, not a documented API. The digest

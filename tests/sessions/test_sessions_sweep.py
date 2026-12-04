@@ -283,3 +283,192 @@ def test_process_table_reads_this_system():
     if procs is None:
         pytest.skip("process listing not available here")
     assert any(pid == os.getppid() for pid, _, _ in procs)
+
+
+# ---------------------------------------------------------------------------------------------
+# Age of uncommitted work, stale worktrees, and the log without repeats
+# ---------------------------------------------------------------------------------------------
+
+DAY = 86400
+
+
+def backdate(path, seconds_ago):
+    """Set the mtime of `path` and everything under it (but not .git) to `seconds_ago`."""
+    t = time.time() - seconds_ago
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d != ".git"]
+        for n in dirs + files:
+            os.utime(os.path.join(root, n), (t, t), follow_symlinks=False)
+    os.utime(path, (t, t))
+
+
+def dirty_wt(repo, slug, days_ago):
+    wt = add_wt(repo, slug)
+    (wt / "README.md").write_text("half done\n")
+    (wt / "notes.txt").write_text("idea\n")
+    backdate(wt, days_ago * DAY)
+    return wt
+
+
+def test_dirty_line_says_when_it_was_last_touched(repo):
+    dirty_wt(repo, "recent", 0.2)
+    line = line_for(run(repo, now=time.time()), "recent")
+    assert "uncommitted changes (2 paths, last touched 4 h ago)" in line and "stale" not in line
+
+
+def test_dirty_untouched_past_threshold_is_stale(repo):
+    wt = dirty_wt(repo, "old", 5)
+    line = line_for(run(repo, now=time.time()), "old")
+    assert "(2 paths, last touched 5 days ago); stale (over 3 days)" in line
+    assert "commit it or remove it yourself" in line
+    assert wt.exists() and (wt / "notes.txt").exists()
+
+
+def test_stale_threshold_is_configurable_and_zero_turns_it_off(repo):
+    dirty_wt(repo, "old", 5)
+    assert "stale" not in line_for(ws.sweep([str(repo)], GLOBS, 60, True, [], [], time.time(), stale_days=7), "old")
+    assert "stale" not in line_for(ws.sweep([str(repo)], GLOBS, 60, True, [], [], time.time(), stale_days=0), "old")
+    assert "stale (over 1 days)" in line_for(ws.sweep([str(repo)], GLOBS, 60, True, [], [], time.time(), stale_days=1), "old")
+
+
+def test_index_and_ignored_files_do_not_count_as_touching_the_work(repo):
+    (repo / ".gitignore").write_text("build/\n")
+    git(repo, "add", ".gitignore")
+    git(repo, "commit", "-q", "-m", "ignore build")
+    git(repo, "push", "-q")
+    wt = dirty_wt(repo, "old", 5)
+    git(wt, "status")  # refreshes the index
+    (wt / "build").mkdir()
+    (wt / "build" / "out.log").write_text("fresh\n")
+    assert "stale" in line_for(run(repo, now=time.time()), "old")
+
+
+def test_untracked_directory_counts_the_files_inside(repo):
+    wt = add_wt(repo, "newdir")
+    (wt / "pkg" / "deep").mkdir(parents=True)
+    (wt / "pkg" / "deep" / "mod.py").write_text("x = 1\n")
+    backdate(wt, 5 * DAY)
+    entries, _ = ws.git_status(str(wt))
+    assert entries == [("??", "pkg/")]
+    assert "stale" in line_for(run(repo, now=time.time()), "newdir")
+    (wt / "pkg" / "deep" / "mod.py").write_text("x = 2\n")  # only the file is new, not the folders
+    assert "stale" not in line_for(run(repo, now=time.time()), "newdir")
+
+
+def test_deleted_file_counts_its_folder(repo):
+    wt = add_wt(repo, "deleted")
+    os.unlink(wt / "src" / "cart.py")
+    backdate(wt, 5 * DAY)
+    assert "(1 paths, last touched 5 days ago); stale" in line_for(run(repo, now=time.time()), "deleted")
+    os.utime(wt / "src", None)  # the deletion just happened
+    assert "stale" not in line_for(run(repo, now=time.time()), "deleted")
+
+
+def test_status_entries_renames_and_odd_names(repo):
+    wt = add_wt(repo, "odd")
+    git(wt, "mv", "old.txt", "new name.txt")
+    (wt / 'we "ird"\nname.txt').write_text("x")
+    (wt / "README.md").write_text("changed\n")
+    entries, err = ws.git_status(str(wt))
+    assert err == ""
+    assert sorted(entries) == sorted([(" M", "README.md"), ("R ", "new name.txt"), ("??", 'we "ird"\nname.txt')])
+    t = time.time() - 4 * DAY
+    os.utime(wt / 'we "ird"\nname.txt', (t, t))
+    assert ws.dirty_touched(str(wt), [("??", 'we "ird"\nname.txt')]) == pytest.approx(t)
+
+
+def test_dirty_touched_caps_stat_calls(tmp_path, monkeypatch):
+    big = tmp_path / "wt" / "big"
+    big.mkdir(parents=True)
+    for i in range(50):
+        (big / f"f{i}").write_text("")
+    calls = []
+    real = os.lstat
+    monkeypatch.setattr(ws.os, "lstat", lambda p, *a, **k: calls.append(p) or real(p, *a, **k))
+    assert ws.dirty_touched(str(tmp_path / "wt"), [("??", "big/")], limit=10)
+    assert len(calls) <= 11
+
+
+def test_dirty_touched_nothing_readable_is_none(tmp_path):
+    assert ws.dirty_touched(str(tmp_path / "gone"), [(" M", "a.txt")]) is None
+
+
+@pytest.mark.parametrize("secs,want", [(30, "0 min"), (89 * 60, "89 min"), (47.9 * 3600, "47 h"), (3.99 * DAY, "3 days")])
+def test_fmt_age_rounds_down(secs, want):
+    assert ws.fmt_age(secs) == want
+
+
+def test_stale_worktrees_for_doctor(repo, tmp_path):
+    dirty_wt(repo, "stale-one", 5)
+    dirty_wt(repo, "fresh-one", 1)
+    add_wt(repo, "clean")
+    locked = dirty_wt(repo, "locked-one", 5)
+    git(repo, "worktree", "lock", str(locked))
+    found, checked, total = ws.stale_worktrees([str(repo)], GLOBS, 3)
+    assert [(os.path.basename(p), n) for p, n, _ in found] == [("stale-one", 2)]
+    assert found[0][2] == pytest.approx(5 * DAY, abs=60)
+    assert (checked, total) == (4, 4)
+    found, checked, total = ws.stale_worktrees([str(repo)], GLOBS, 3, deadline=time.monotonic() - 1)
+    assert (found, checked, total) == ([], 0, 4)
+
+
+def test_stale_worktrees_skips_unreadable_repos(tmp_path):
+    broken = tmp_path / "code" / "broken"
+    (broken / ".git").mkdir(parents=True)
+    assert ws.find_repos([str(tmp_path / "code"), str(tmp_path / "missing")]) == [os.path.realpath(broken)]
+    assert ws.stale_worktrees([str(broken), str(tmp_path / "missing")], GLOBS, 3) == ([], 0, 0)
+
+
+def read_log():
+    path = os.path.join(os.environ["XDG_CACHE_HOME"], "roommates", "worktree-sweep.log")
+    with open(path, encoding="utf-8") as fh:
+        return [line.split(" ", 1)[1].rstrip("\n") for line in fh]
+
+
+def test_log_skips_repeats_until_the_reason_changes(tmp_path):
+    state = str(tmp_path / "state.json")
+    a1 = "keep app/.claude/worktrees/a: uncommitted changes (8 paths, last touched 5 h ago)"
+    a2 = "keep app/.claude/worktrees/a: uncommitted changes (8 paths, last touched 6 h ago)"
+    b = "keep app/.claude/worktrees/b: HEAD is not on any remote branch (unpushed commits)"
+    gone = "removed app/.claude/worktrees/c (branch kept)"
+    err = "keep app/.claude/worktrees/d: git status failed (boom)"
+    ws.log_lines([a1, b, gone, err], state)
+    ws.log_lines([a2, b, gone, err], state)  # only the age moved: a and b not logged again
+    assert read_log() == [a1, b, gone, err, gone, err]
+    a3 = "keep app/.claude/worktrees/a: uncommitted changes (9 paths, last touched 1 min ago)"
+    a4 = "keep app/.claude/worktrees/a: uncommitted changes (9 paths, last touched 4 days ago); stale (over 3 days): look"
+    ws.log_lines([a3], state)  # path count changed
+    ws.log_lines([a4], state)  # crossed into stale
+    ws.log_lines([], state)  # a went away ...
+    ws.log_lines([a4, b], state)  # ... and came back, with b
+    assert read_log()[6:] == [a3, a4, a4, b]
+
+
+def test_log_with_unreadable_state_logs_everything(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text("{not json")
+    line = "keep app/.claude/worktrees/a: locked"
+    ws.log_lines([line], str(state))
+    ws.log_lines([line], str(state))
+    assert read_log() == [line]
+
+
+def test_cli_logs_a_kept_dirty_worktree_once(repo, tmp_path):
+    dirty_wt(repo, "left", 5)
+    root = str(tmp_path / "code")
+    for _ in range(3):
+        r = h.run_cli("worktree-sweep", "--root", root, cwd=str(tmp_path))
+        assert r.returncode == 0 and "left: uncommitted changes (2 paths, last touched 5 days ago); stale" in r.stdout
+    logged = read_log()
+    assert len(logged) == 1 and "stale" in logged[0]
+    r = h.run_cli("worktree-sweep", "--root", root, "--stale-days", "0", "--dry-run", cwd=str(tmp_path))
+    assert r.returncode == 0 and "stale" not in r.stdout
+    assert len(read_log()) == 1
+
+
+def test_cli_bad_stale_days():
+    h.write_config('[sessions]\nworktree_roots = ["/x"]\nstale_dirty_days = "a week"\n')
+    r = h.run_cli("worktree-sweep")
+    assert r.returncode == 1 and "stale_dirty_days" in r.stderr
+    r = h.run_cli("worktree-sweep", "--stale-days", "-1", env={"ROOMMATES_CONFIG": "/nonexistent/c.toml"})
+    assert r.returncode == 1 and "--stale-days" in r.stderr

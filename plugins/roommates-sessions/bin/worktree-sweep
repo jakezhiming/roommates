@@ -5,6 +5,7 @@
   worktree-sweep --dry-run         only say what would be removed, and why the rest stay
   worktree-sweep --root ~/code     sweep repos under this directory (repeatable)
   worktree-sweep --min-age 120     minutes with no change before a worktree counts as quiet
+  worktree-sweep --stale-days 7    days before untouched uncommitted work is called stale
 
 Scope: git repos at or directly under each `[sessions] worktree_roots` entry (or --root), and
 only their worktrees that match `[sessions] worktree_globs` (default `<worktree_dir>/*`, which is `.claude/worktrees/*`,
@@ -21,8 +22,15 @@ Removal unlinks the node_modules symlinks, then runs `git worktree remove` (neve
 `git worktree prune`. The branch is kept. Worktrees whose directory is already gone are pruned.
 Ignored files (build output, a copied .env) go with the worktree, as with `git worktree remove`.
 
+A worktree with uncommitted changes is never removed. Its line says how long ago those changes
+were last touched (the newest mtime among the paths `git status` lists), and calls it stale past
+`[sessions] stale_dirty_days` (default 3; 0 turns that off), for you to commit or remove yourself.
+`roommates doctor` warns about stale ones too.
+
 Exit codes: 0 done (also when nothing was in scope), 1 error (bad config, git missing).
-Log: ~/.cache/roommates/worktree-sweep.log (not written on --dry-run).
+Log: ~/.cache/roommates/worktree-sweep.log (not written on --dry-run). Removals and errors are
+always logged; a worktree kept for a reason that lasts until someone acts (uncommitted changes,
+unpushed commits, locked) is logged when that reason first shows up or changes, not every run.
 """
 
 from __future__ import annotations
@@ -32,6 +40,8 @@ import fnmatch
 import glob
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import time
@@ -43,14 +53,16 @@ DEFAULT_GLOBS = [".claude/worktrees/*"]
 DEFAULT_MIN_AGE = 60
 TRANSCRIPT_TAIL = 16 * 1024 * 1024
 WALK_LIMIT = 20000  # files looked at per worktree for the quiet check
+DEFAULT_STALE_DAYS = 3  # clears a weekend away (Friday evening to Monday morning is ~2.6 days)
+STAT_LIMIT = 2000  # stat calls per worktree for the age of its uncommitted changes
 
 
-def git(cwd: str, *args: str, timeout: int = 60) -> tuple:
+def git(cwd: str, *args: str, timeout: float = 60, strip: bool = True) -> tuple:
     try:
         r = subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, "", str(e)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+    return r.returncode, r.stdout.strip() if strip else r.stdout, r.stderr.strip()
 
 
 # ---------------------------------------------------------------------------------------------
@@ -98,18 +110,56 @@ def in_scope(path: str, repo: str, globs: list) -> bool:
     return False
 
 
-def node_modules_links(path: str, status: str) -> list | None:
-    """Untracked `node_modules` symlinks from `git status --porcelain`, or None when anything
+def git_status(path: str, timeout: float = 60) -> tuple:
+    """(entries, error) from `git status --porcelain -z`: entries are (XY, path relative to the
+    worktree), an untracked directory as `dir/`. -z keeps odd file names unquoted.
+    --no-optional-locks: a plain status refreshes the index, which would restart the quiet period."""
+    code, out, err = git(path, "--no-optional-locks", "status", "--porcelain", "-z", timeout=timeout, strip=False)
+    if code != 0:
+        return None, err or f"exit {code}"
+    entries, parts, i = [], out.split("\0"), 0
+    while i < len(parts):
+        item = parts[i]
+        i += 1
+        if len(item) < 4:
+            continue
+        if "R" in item[:2] or "C" in item[:2]:
+            i += 1  # a rename or copy: its original path comes next
+        entries.append((item[:2], item[3:]))
+    return entries, ""
+
+
+def node_modules_links(path: str, entries: list) -> list | None:
+    """Untracked `node_modules` symlinks among the `git status` entries, or None when anything
     else is uncommitted."""
     links = []
-    for line in status.splitlines():
-        rel = line[3:].rstrip("/")
-        full = os.path.join(path, rel)
-        if line.startswith("?? ") and os.path.basename(rel) == "node_modules" and os.path.islink(full):
+    for xy, rel in entries:
+        full = os.path.join(path, rel.rstrip("/"))
+        if xy == "??" and os.path.basename(full) == "node_modules" and os.path.islink(full):
             links.append(full)
         else:
             return None
     return links
+
+
+def walk_newest(top: str, limit: int, stop_after: float | None = None) -> tuple:
+    """(newest mtime, entries looked at) for `top` and everything under it: symlinks not followed,
+    `.git` skipped, at most `limit` entries. Stops early once something is newer than
+    `stop_after`."""
+    newest, seen = 0.0, 0
+    for dirpath, dirnames, filenames in os.walk(top):
+        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)) and d != ".git"]
+        for name in [""] + filenames:
+            if seen >= limit:
+                return newest, seen
+            try:
+                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
+            except OSError:
+                pass
+            seen += 1
+        if stop_after is not None and newest > stop_after:
+            break
+    return newest, seen
 
 
 def last_change(path: str, gitdir: str, now: float, min_age_s: float) -> float:
@@ -121,18 +171,53 @@ def last_change(path: str, gitdir: str, now: float, min_age_s: float) -> float:
             newest = max(newest, os.path.getmtime(os.path.join(gitdir, f)))
         except OSError:
             pass
-    seen = 0
-    for dirpath, dirnames, filenames in os.walk(path):
-        dirnames[:] = [d for d in dirnames if not os.path.islink(os.path.join(dirpath, d)) and d != ".git"]
-        for name in [""] + filenames:
-            try:
-                newest = max(newest, os.lstat(os.path.join(dirpath, name)).st_mtime)
-            except OSError:
-                pass
-            seen += 1
-        if now - newest < min_age_s or seen > WALK_LIMIT:
+    if now - newest < min_age_s:
+        return newest
+    return max(newest, walk_newest(path, WALK_LIMIT, stop_after=now - min_age_s)[0])
+
+
+def dirty_touched(path: str, entries: list, limit: int = STAT_LIMIT) -> float | None:
+    """When the uncommitted changes were last touched: the newest mtime among the paths `git status`
+    listed, with everything under a listed untracked directory. A deleted path counts its nearest
+    remaining parent directory, whose mtime the deletion set. At most `limit` stat calls, the listed
+    paths first. The git index is left out: `git status` or an editor refreshes it without
+    touching the work. None when nothing could be read."""
+    newest, budget, dirs = 0.0, limit, []
+    for _, rel in entries:
+        if budget <= 0:
             break
-    return newest
+        full = os.path.join(path, rel.rstrip("/"))
+        while True:
+            budget -= 1
+            try:
+                st = os.lstat(full)
+                break
+            except OSError:
+                if len(full) <= len(path) or budget <= 0:
+                    st = None
+                    break
+                full = os.path.dirname(full)
+        if st is None:
+            continue
+        newest = max(newest, st.st_mtime)
+        if stat.S_ISDIR(st.st_mode) and rel.endswith("/"):
+            dirs.append(full)
+    for d in dirs:
+        if budget <= 0:
+            break
+        found, seen = walk_newest(d, budget)
+        newest, budget = max(newest, found), budget - seen
+    return newest or None
+
+
+def fmt_age(seconds: float) -> str:
+    """Rounded down, so "3 days" is never short of 3 days."""
+    minutes = int(max(0.0, seconds) // 60)
+    if minutes < 90:
+        return f"{minutes} min"
+    if minutes < 48 * 60:
+        return f"{minutes // 60} h"
+    return f"{minutes // 1440} days"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -251,46 +336,131 @@ def mentioned_by(path: str, transcripts: list) -> str | None:
 # ---------------------------------------------------------------------------------------------
 
 
-def sweep(repos: list, globs: list, min_age_min: float, dry_run: bool, procs=None, transcripts=None, now: float | None = None) -> list:
+def in_scope_worktrees(repos: list, globs: list):
+    """(repo, worktree entry, label) for every worktree the sweep looks at."""
+    for repo in repos:
+        for wt in list_worktrees(repo):
+            path = wt["worktree"]
+            if in_scope(path, repo, globs):
+                label = os.path.relpath(path, os.path.dirname(repo)) if path.startswith(os.path.dirname(repo) + os.sep) else path
+                yield repo, wt, label
+
+
+def is_stale(age: float | None, stale_days: float) -> bool:
+    return stale_days > 0 and age is not None and age >= stale_days * 86400
+
+
+def dirty_reason(entries: list, age: float | None, stale_days: float) -> str:
+    """What a kept dirty worktree's line says after its label."""
+    touched = f", last touched {fmt_age(age)} ago" if age is not None else ""
+    out = f"uncommitted changes ({len(entries)} paths{touched})"
+    if is_stale(age, stale_days):
+        out += f"; stale (over {stale_days:g} days): look at it, then commit it or remove it yourself"
+    return out
+
+
+def stale_worktrees(repos: list, globs: list, stale_days: float, now: float | None = None, deadline: float | None = None) -> tuple:
+    """For `roommates doctor`: ([(path, dirty path count, age in seconds)], worktrees checked,
+    worktrees in scope) for in-scope worktrees whose uncommitted changes nobody touched for
+    `stale_days`. Locked ones are left out: someone chose to keep them. Stops checking once
+    time.monotonic() passes `deadline`; a repo or worktree git can't read is skipped."""
+    now = now if now is not None else time.time()
+    found, checked, total = [], 0, 0
+    for _, wt, _ in in_scope_worktrees(repos, globs):
+        total += 1
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
+            continue
+        checked += 1
+        path = wt["worktree"]
+        if "locked" in wt or "prunable" in wt or not os.path.isdir(path):
+            continue
+        entries, _ = git_status(path, timeout=max(1.0, left) if left is not None else 60)
+        if not entries or node_modules_links(path, entries) is not None:
+            continue
+        touched = dirty_touched(path, entries)
+        age = now - touched if touched else None
+        if is_stale(age, stale_days):
+            found.append((path, len(entries), age))
+    return found, checked, total
+
+
+def repeat_key(line: str) -> str | None:
+    """For a line that repeats every run until someone acts (kept for uncommitted changes,
+    unpushed commits or a lock), the part that changes only when its reason does: the line
+    without the age. None for every other line, which is always logged."""
+    if not re.match(r"keep .+?: (uncommitted changes|HEAD is not on any remote branch|locked$)", line):
+        return None
+    return re.sub(r", last touched [^)]* ago", "", line)
+
+
+def log_lines(lines: list, state_file: str) -> None:
+    """Log the lines, leaving out a repeat whose key was already there on the last run. The keys
+    seen this run replace the state file's, so a reason that goes away and comes back is logged
+    again. An unreadable state file means everything is logged."""
+    try:
+        with open(state_file, encoding="utf-8") as fh:
+            before = set(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        before = set()
+    now_keys = []
+    for line in lines:
+        key = repeat_key(line)
+        if key is None or key not in before:
+            rc.log("worktree-sweep", line)
+        if key is not None:
+            now_keys.append(key)
+    try:
+        rc.atomic_write(state_file, json.dumps(sorted(now_keys), indent=0) + "\n")
+    except OSError:
+        pass
+
+
+def sweep(
+    repos: list,
+    globs: list,
+    min_age_min: float,
+    dry_run: bool,
+    procs=None,
+    transcripts=None,
+    now: float | None = None,
+    stale_days: float = DEFAULT_STALE_DAYS,
+) -> list:
     """Check every in-scope worktree and remove the finished ones (unless dry_run). Returns the
     report lines. `procs` and `transcripts` are looked up when None (tests pass fakes)."""
     now = now if now is not None else time.time()
     min_age_s = min_age_min * 60
     lines: list = []
     cands: list = []
-    for repo in repos:
-        for wt in list_worktrees(repo):
-            path = wt["worktree"]
-            if not in_scope(path, repo, globs):
-                continue
-            label = os.path.relpath(path, os.path.dirname(repo)) if path.startswith(os.path.dirname(repo) + os.sep) else path
-            if "locked" in wt:
-                lines.append(f"keep {label}: locked")
-                continue
-            if "prunable" in wt or not os.path.isdir(path):
-                lines.append(f"{'would prune' if dry_run else 'pruned'} {label}: directory is gone")
-                if not dry_run:
-                    git(repo, "worktree", "prune")
-                continue
-            # --no-optional-locks: a plain status refreshes the index, which would restart the quiet period
-            code, status, err = git(path, "--no-optional-locks", "status", "--porcelain")
-            if code != 0:
-                lines.append(f"keep {label}: git status failed ({err[:80]})")
-                continue
-            links = node_modules_links(path, status)
-            if links is None:
-                lines.append(f"keep {label}: uncommitted changes ({len(status.splitlines())} paths)")
-                continue
-            _, remote, _ = git(path, "for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes")
-            if not remote:
-                lines.append(f"keep {label}: HEAD is not on any remote branch (unpushed commits)")
-                continue
-            _, gitdir, _ = git(path, "rev-parse", "--absolute-git-dir")
-            quiet = (now - last_change(path, gitdir, now, min_age_s)) / 60
-            if quiet < min_age_min:
-                lines.append(f"keep {label}: changed {max(0, quiet):.0f} min ago (quiet period {min_age_min:g} min)")
-                continue
-            cands.append((repo, path, label, links))
+    for repo, wt, label in in_scope_worktrees(repos, globs):
+        path = wt["worktree"]
+        if "locked" in wt:
+            lines.append(f"keep {label}: locked")
+            continue
+        if "prunable" in wt or not os.path.isdir(path):
+            lines.append(f"{'would prune' if dry_run else 'pruned'} {label}: directory is gone")
+            if not dry_run:
+                git(repo, "worktree", "prune")
+            continue
+        entries, err = git_status(path)
+        if entries is None:
+            lines.append(f"keep {label}: git status failed ({err[:80]})")
+            continue
+        links = node_modules_links(path, entries)
+        if links is None:
+            touched = dirty_touched(path, entries)
+            lines.append(f"keep {label}: {dirty_reason(entries, now - touched if touched else None, stale_days)}")
+            continue
+        _, remote, _ = git(path, "for-each-ref", "--count=1", "--contains", "HEAD", "--format=%(refname:short)", "refs/remotes")
+        if not remote:
+            lines.append(f"keep {label}: HEAD is not on any remote branch (unpushed commits)")
+            continue
+        _, gitdir, _ = git(path, "rev-parse", "--absolute-git-dir")
+        quiet = (now - last_change(path, gitdir, now, min_age_s)) / 60
+        if quiet < min_age_min:
+            lines.append(f"keep {label}: changed {max(0, quiet):.0f} min ago (quiet period {min_age_min:g} min)")
+            continue
+        cands.append((repo, path, label, links))
 
     if cands and procs is None:
         procs = process_table()
@@ -326,11 +496,39 @@ def sweep(repos: list, globs: list, min_age_min: float, dry_run: bool, procs=Non
     return lines
 
 
+def settings(cfg: dict) -> tuple:
+    """(roots, globs, min_age minutes, stale_days) from the config, with defaults. Raises
+    ValueError naming the bad key."""
+    roots = rc.get(cfg, "sessions.worktree_roots", [])
+    wt_dir = rc.get(cfg, "sessions.worktree_dir", "")
+    globs = rc.get(cfg, "sessions.worktree_globs", [wt_dir.rstrip("/") + "/*"] if isinstance(wt_dir, str) and wt_dir else DEFAULT_GLOBS)
+    min_age = rc.get(cfg, "sessions.sweep_min_age_minutes", DEFAULT_MIN_AGE)
+    stale_days = rc.get(cfg, "sessions.stale_dirty_days", DEFAULT_STALE_DAYS)
+    if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots):
+        raise ValueError("[sessions] worktree_roots must be a list of directories")
+    if not isinstance(globs, list) or not all(isinstance(g, str) for g in globs):
+        raise ValueError("[sessions] worktree_globs must be a list of patterns")
+    if not is_number(min_age):
+        raise ValueError("[sessions] sweep_min_age_minutes must be a number of minutes, 0 or more")
+    if not is_number(stale_days):
+        raise ValueError("[sessions] stale_dirty_days must be a number of days, 0 or more (0: off)")
+    return roots, globs, float(min_age), float(stale_days)
+
+
+def is_number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
+
+
 def main(argv: list | None = None) -> int:
     ap = argparse.ArgumentParser(prog="worktree-sweep", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dry-run", action="store_true", help="only list what would be removed and why others stay")
     ap.add_argument("--root", action="append", help="directory holding git repos (repeatable; replaces worktree_roots)")
-    ap.add_argument("--min-age", type=float, help="minutes with no change before removal (default 60)")
+    ap.add_argument("--min-age", type=float, help=f"minutes with no change before removal (default {DEFAULT_MIN_AGE})")
+    ap.add_argument(
+        "--stale-days",
+        type=float,
+        help=f"days untouched before uncommitted work is called stale (default {DEFAULT_STALE_DAYS}; 0: off)",
+    )
     a = ap.parse_args(argv)
     rc.exit_if_sandboxed()  # every session there would look dead, so its worktree would look finished
     try:
@@ -339,24 +537,22 @@ def main(argv: list | None = None) -> int:
         rc.die(f"bad config {rc.config_path()}: {e}")
     if not rc.which("git"):
         rc.die("git not found on PATH")
-    roots = a.root or rc.get(cfg, "sessions.worktree_roots", [])
-    wt_dir = rc.get(cfg, "sessions.worktree_dir", "")
-    globs = rc.get(cfg, "sessions.worktree_globs", [wt_dir.rstrip("/") + "/*"] if isinstance(wt_dir, str) and wt_dir else DEFAULT_GLOBS)
-    min_age = a.min_age if a.min_age is not None else rc.get(cfg, "sessions.sweep_min_age_minutes", DEFAULT_MIN_AGE)
-    if not isinstance(roots, list) or not all(isinstance(r, str) for r in roots):
-        rc.die("[sessions] worktree_roots must be a list of directories")
-    if not isinstance(globs, list) or not all(isinstance(g, str) for g in globs):
-        rc.die("[sessions] worktree_globs must be a list of patterns")
-    if not isinstance(min_age, (int, float)) or isinstance(min_age, bool) or min_age < 0:
-        rc.die("[sessions] sweep_min_age_minutes must be a number of minutes, 0 or more")
+    try:
+        roots, globs, min_age, stale_days = settings(cfg)
+    except ValueError as e:
+        rc.die(str(e))
+    roots = a.root or roots
+    min_age = a.min_age if a.min_age is not None else min_age
+    stale_days = a.stale_days if a.stale_days is not None else stale_days
+    if min_age < 0 or stale_days < 0:
+        rc.die("--min-age and --stale-days must be 0 or more")
     if not roots:
         print("nothing to sweep: set [sessions] worktree_roots in the roommates config, or pass --root DIR")
         return 0
-    lines = sweep(find_repos(roots), globs, float(min_age), a.dry_run)
+    lines = sweep(find_repos(roots), globs, min_age, a.dry_run, stale_days=stale_days)
     print("\n".join(lines) if lines else "no worktrees in scope")
     if not a.dry_run:
-        for line in lines:
-            rc.log("worktree-sweep", line)
+        log_lines(lines, os.path.join(rc.state_dir("sessions"), "worktree-sweep-kept.json"))
     return 0
 
 

@@ -27,6 +27,13 @@ flag is called out under **Changed**.
 - memory: when an OOM kill happens inside a test-pg container, mem-watch's log line and
   notification name the container, so it reads as "this test database is too big for its cap",
   not "the machine ran out of memory".
+- sessions: worktrees the sweep keeps because of uncommitted changes no longer sit there
+  unnoticed. Each one's line says when that work was last touched, and past
+  `[sessions] stale_dirty_days` (default 3; 0 turns it off) it is called stale and
+  `roommates doctor` warns, naming each worktree with its dirty path count and age.
+  roommates still never removes uncommitted work. The sweep log no longer repeats the same
+  "keep … uncommitted changes" line every 30 minutes: a kept worktree is logged when it first
+  shows up and when its reason changes; removals and errors are still logged every run.
 
 ### Changed
 
