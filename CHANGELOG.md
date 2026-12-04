@@ -19,6 +19,13 @@ flag is called out under **Changed**.
   commands. See
   [docs/harnesses.md](docs/harnesses.md).
 
+### Changed
+
+- browser: `roommates doctor` no longer warns just because the dedicated Chrome isn't running.
+  That is the normal state between uses (the browser skill runs `browser-up` when a session needs
+  it), so a healthy machine always showed one warning. It still warns when there is no Chrome to
+  start.
+
 ### Fixed
 
 - common, dev, browser, sessions: inside Codex's sandbox, which hides every other process,

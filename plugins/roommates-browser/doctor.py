@@ -59,6 +59,7 @@ def checks() -> list:
     import importlib.machinery  # browser-up has no .py suffix: load it by path
     import importlib.util
 
+    chrome = None
     try:
         loader = importlib.machinery.SourceFileLoader("browser_up", os.path.join(HERE, "bin", "browser-up"))
         spec = importlib.util.spec_from_loader("browser_up", loader)
@@ -79,7 +80,10 @@ def checks() -> list:
     if ver:
         add("ok", "cdp", f"{ver.get('Browser', 'Chrome')} answers on {bl.cdp_url(s)}")
     else:
-        add("warn", "cdp", f"nothing answers on {bl.cdp_url(s)}; run browser-up")
+        # Not running is the normal state between uses: the browser skill runs browser-up when a
+        # session needs it. It is only worth a warning when there is no Chrome to start.
+        state = "ok" if chrome else "warn"
+        add(state, "cdp", f"nothing answers on {bl.cdp_url(s)} yet; browser-up starts Chrome when a session needs it")
 
     installed = bl.mcp_installed_version(s)
     if installed == bl.MCP_VERSION:
