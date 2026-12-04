@@ -34,9 +34,6 @@ flag is called out under **Changed**.
   sits in the same RAM-backed data directory as the data, and Postgres' default let it grow to
   about the size of the data, so a 1 GB container was killed at about 0.85 GB of test data; it
   now holds about twice that. New containers only: `test-pg stop` and start again.
-
-### Changed
-
 - browser: `roommates doctor` no longer warns just because the dedicated Chrome isn't running.
   That is the normal state between uses (the browser skill runs `browser-up` when a session needs
   it), so a healthy machine always showed one warning. It still warns when there is no Chrome to
