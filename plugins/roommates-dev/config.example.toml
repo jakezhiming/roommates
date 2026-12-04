@@ -8,7 +8,8 @@
 # [dev.test_pg]
 # engine = "auto"                 # auto (docker, then podman) | docker | podman | a path
 # image = "postgres:17-alpine"    # or "pgvector/pgvector:pg17" for the vector extension
-# memory = "1g"                   # container memory cap; the tmpfs data counts against it
+# memory = "1g"                   # container memory cap: the data and WAL live in RAM inside it
+                                  # (a project's [test_pg] memory wins)
 # port_min = 55400                # ports handed out on 127.0.0.1
 # port_max = 55499
 # max_age_hours = 12              # `start` removes test-pg containers older than this
@@ -40,3 +41,4 @@
 # [test_pg]
 # migrate = "npm run db:migrate"  # run from the repo root with DATABASE_URL and PG* set
 # db = "app_test"
+# memory = "4g"                   # this project's container memory cap, for a big test dataset

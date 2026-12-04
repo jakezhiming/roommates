@@ -18,7 +18,8 @@ Each check, with thresholds from [memory] in the config ("auto" scales them to t
     still there at the next check. Never a server started with setsid, an MCP server, tmux, or a
     Claude Code process.
   - any kernel or earlyoom OOM kill logged since the last check (Linux, journalctl or dmesg when
-    readable): a notification naming it
+    readable): a notification naming it, and the test-pg container when a test database
+    outgrew its own memory cap (one `docker inspect` per container named, only then)
 
 The kill looks at RAM alone because swap headroom hides the danger: a machine can have
 gigabytes of swap free and still freeze once RAM itself is gone.
@@ -48,6 +49,9 @@ import roommates_common as rc  # noqa: E402
 GB = rc.GB
 OOM_KERNEL = re.compile(r"Out of memory: Killed process|oom-kill:|Memory cgroup out of memory")
 OOM_EARLYOOM = re.compile(r"sending SIG\w+ to process")  # not earlyoom's start-up banner
+# The container a kernel OOM line's memory cgroup belongs to: Docker (systemd or cgroupfs driver)
+# or Podman. Group 1 picks the engine, group 2 is the container id.
+OOM_CONTAINER = re.compile(r"oom_memcg=[^,]*?\b(docker|libpod)[-/]([0-9a-f]{64})\b")
 
 
 class Watch(memcore.World):
@@ -69,6 +73,20 @@ class Watch(memcore.World):
 
     def oom_events(self, since: float) -> list:
         return oom_events(since, self.now())
+
+    def test_pg_container(self, engine: str, cid: str) -> str:
+        """The name of container `cid` if test-pg made it (it has the roommates.test-pg label),
+        else ''. One engine call; only made when an OOM line names a container."""
+        exe = rc.which(engine)
+        if not exe:
+            return ""
+        fmt = '{{index .Config.Labels "roommates.test-pg"}} {{.Name}}'
+        try:
+            out = subprocess.run([exe, "inspect", "-f", fmt, cid], capture_output=True, text=True, timeout=10, check=False).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        flag, _, name = out.strip().partition(" ")
+        return name.lstrip("/") if flag == "1" else ""
 
 
 def _run(cmd: list) -> str:
@@ -110,6 +128,23 @@ def oom_events(since: float, now: float, run=_run, platform: str | None = None, 
     return out
 
 
+def test_pg_kills(world: Watch, events: list) -> dict:
+    """{event line: test-pg container name} for kernel OOM lines whose memory cgroup is a test-pg
+    container: its database outgrew the container's memory cap, the machine didn't run out."""
+    names: dict = {}
+    out = {}
+    for ev in events:
+        m = OOM_CONTAINER.search(ev)
+        if not m:
+            continue
+        engine = "podman" if m.group(1) == "libpod" else "docker"
+        if m.group(2) not in names:
+            names[m.group(2)] = world.test_pg_container(engine, m.group(2))
+        if names[m.group(2)]:
+            out[ev] = names[m.group(2)]
+    return out
+
+
 def _protected_pids(world: memcore.World, procs: dict) -> set:
     """Processes that are never signalled: this command's own ancestors and every registered
     Claude Code session process."""
@@ -138,9 +173,14 @@ def check(world: Watch, dry_run: bool = False) -> list:
     procs = None
 
     events = world.oom_events(float(state.get("last_check", now - 60)))
-    lines += [f"OOM kill since last check: {ev}" for ev in events]
+    test_pg = test_pg_kills(world, events) if events else {}
+    lines += [f"OOM kill since last check{f' (test-pg container {test_pg[ev]})' if ev in test_pg else ''}: {ev}" for ev in events]
     if events:
-        notes.append(("Memory: a process was OOM-killed", f"{len(events)} kill(s), latest: {events[-1][:160]}. Now {status}."))
+        body = f"{len(events)} kill(s), latest: {events[-1][:160]}. Now {status}."
+        if test_pg:
+            dbs = ", ".join(sorted(set(test_pg.values())))
+            body = f"test-pg database {dbs} outgrew its memory cap: raise [dev.test_pg] memory. " + body
+        notes.append(("Memory: a process was OOM-killed", body))
 
     # kill: RAM alone
     if ram < t["kill_gb"]:
