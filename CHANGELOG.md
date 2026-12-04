@@ -7,6 +7,29 @@ flag is called out under **Changed**.
 
 ## [Unreleased]
 
+### Added
+
+- core: `roommates link` also finds plugins installed only by Codex CLI
+  (`$CODEX_HOME/plugins/cache/roommates/`, default `~/.codex`), and its shims follow Codex's
+  updates. A plugin Claude Code also has is still used from Claude Code's install. Codex and Grok
+  Build don't put a plugin's `bin/` on PATH, so these shims are how their shells find the CLIs.
+- docs: Codex's sandbox limits, the `[mcp_servers.browser]` setting Codex needs (it doesn't expand
+  `${ROOMMATES_BROWSER_MCP_PORT:-18510}` in `.mcp.json`), how to run the roommates CLIs outside
+  the sandbox (an approval prompt, or a Codex rule; both checked live), and the Codex uninstall
+  commands. See
+  [docs/harnesses.md](docs/harnesses.md).
+
+### Fixed
+
+- common, dev, browser, sessions: inside Codex's sandbox, which hides every other process,
+  roommates no longer removes other sessions' leases and dev-server entries as dead (a Codex
+  `dev-server ls` deleted a live Grok session's server entry, leaving its port held by an
+  untracked server). `dev-server`, `test-pg`, `browser-lock` and `worktree-sweep` now exit 1 there
+  with "can't run inside Codex's sandbox … Run this exact command outside the sandbox" instead of
+  acting, or crashing on the read-only state folder. The test is the sandbox's PID 1
+  (`codex-linux-sandbox` or `bwrap`), or `CODEX_SANDBOX` on macOS, not the PID namespace alone:
+  WSL2 distros and containers have their own namespace too, and roommates works there.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

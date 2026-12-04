@@ -25,8 +25,8 @@ Examples:
   browser-lock stop
   browser-lock stop --session 1f2e3d4c-...   # what the SessionEnd hook runs
 
-Exit codes: 0 ok; 1 failed (Chrome down, CDP error, no window, the human has control);
-2 bad usage.
+Exit codes: 0 ok; 1 failed (Chrome down, CDP error, no window, the human has control, run
+inside Codex's sandbox); 2 bad usage.
 """
 
 from __future__ import annotations
@@ -358,6 +358,7 @@ def main(argv: list | None = None) -> int:
     if not a.cmd:
         p.print_help()
         return 2
+    rc.exit_if_sandboxed()
     try:
         s = bl.settings()
     except (bl.ConfigError, rc.TomlError) as e:

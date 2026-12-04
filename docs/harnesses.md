@@ -2,7 +2,8 @@
 
 roommates is built for Claude Code, and since 1.1.0 its shell-command guards also work under Codex
 CLI and Grok Build. This page records what each of those harnesses and Antigravity gives, what
-already works, and what breaks. Checked on 2026-12-03.
+already works, and what breaks. Checked on 2026-12-03, and Codex's sandbox and the CLIs under
+Codex and Grok Build on 2026-12-04.
 
 ## What roommates needs from a harness
 
@@ -103,7 +104,99 @@ Then in the TUI (default permissions):
   using echo", the model hit the `ask` rule, didn't retry or work around it, and answered "To
   approve it, run this exact command yourself in Codex: `!echo roommates-ask-probe > notes.txt`".
 
-Not checked: `roommates link`/doctor under Codex; the browser `SessionEnd` hook.
+Not checked: the browser `SessionEnd` hook.
+
+### Codex's sandbox and the roommates CLIs
+
+**Verdict: run `dev-server`, `test-pg`, `browser-lock` and `worktree-sweep` outside the sandbox.
+Inside it they now refuse, because there they would remove other sessions' live entries.**
+
+By default (`workspace-write`) Codex runs every shell command in a sandbox. On Linux that is
+bubblewrap, with Codex's own `codex-linux-sandbox` helper as PID 1 of a fresh PID namespace. Seen
+on 0.173.0 with `codex sandbox -- <cmd>`, which needs no model calls:
+
+| What | In the sandbox |
+|---|---|
+| Other processes | hidden. `echo $$` printed 2, only 4 processes were visible, and host pids failed `kill -0`. Every other session looks dead. |
+| roommates' state (`~/.local/state/roommates`, `~/.cache/roommates`) | read-only. 1.1.0's `dev-server` crashed with `OSError: [Errno 30] Read-only file system: '…/dev-servers/.lock'`. |
+| The same, made writable (`--add-dir ~/.local/state/roommates --add-dir ~/.cache/roommates`) | the harm: 1.1.0's `dev-server ls` reported "No dev servers" and deleted a live server's entry; the server kept running on its port, untracked. Reproduced again on 2026-12-04 with a probe server. |
+| localhost | blocked: `browser-lock` got `EPERM` on `127.0.0.1:9222` until `-c sandbox_workspace_write.network_access=true`. |
+| A server started with `dev-server run` | dies when that command ends. |
+
+What roommates does now: `rc.sandbox()` names the sandbox when PID 1 is `codex-linux-sandbox` or
+`bwrap` (or, on macOS, when Codex's Seatbelt sets `CODEX_SANDBOX`; not run here). Then:
+
+- `dev-server`, `test-pg`, `browser-lock` and `worktree-sweep` exit 1 before doing anything, with
+  `<cli>: can't run inside Codex's sandbox: it hides the other sessions' processes … Run this exact
+  command outside the sandbox: request escalated permissions for it (the user approves), or ask
+  the user to run it in their own terminal.` `--help` still works.
+- `Leases.sweep()` and `dev-server`'s pruning remove nothing there, whoever calls them.
+
+A PID namespace other than the kernel's first one (inode 4026531836) is not the test: every WSL2
+distro runs in its own (here 4026532223; Docker's `--pid=host` shows the same one), and so does
+every container, and in both the agent and its peers share it. PID 1 tells them apart: `/sbin/init`
+in WSL, the container's own command in Docker.
+
+**Running them outside the sandbox: both ways work.** Checked live on 2026-12-04 (Codex 0.173.0
+logged in with ChatGPT, this branch's CLIs, a probe server on scratch state, the prompt "run
+`dev-server ls`"):
+
+| How | What happened |
+|---|---|
+| No rule, headless `codex exec` (no approvals) | `dev-server` refused with the message above; the model reported it verbatim and didn't retry or work around it. The probe's entry stayed. |
+| An allow rule (below), headless | Codex ran `dev-server ls` outside the sandbox without asking and it listed the probe. The rule matched although Codex runs the command as `bash -lc 'dev-server ls'`. |
+| No rule, the TUI with on-request approvals | asked "Which dev servers are running…? Use dev-server ls", the model asked "May I run `dev-server ls` outside the sandbox…?"; once approved it listed the probe. Codex also offered "don't ask again for commands that start with `dev-server ls`". Asked instead to "run it once and show the output verbatim", the model only reported the refusal. |
+| No rule, the TUI, 3 fresh sessions with that same question | 2 of 3 asked to escalate on their first try ("May I run `dev-server ls` outside the sandbox to see servers shared by other sessions on this machine?"); one read the dev-servers skill first. The third ran it in the sandbox, got the refusal, and stopped to tell the user it has to run outside the sandbox, without asking to escalate. |
+
+To skip the prompts, allow the CLIs in `~/.codex/rules/default.rules` (Codex's
+[rules](https://developers.openai.com/codex/rules) run an `allow` match outside the sandbox):
+
+```starlark
+prefix_rule(pattern = [["dev-server", "test-pg", "browser-lock", "browser-up"]], decision = "allow")
+```
+
+`codex execpolicy check --rules <file> -- <command>` shows what a rule matches (`rm -rf /`
+doesn't). Even outside the sandbox, a server started by `dev-server run` lives only as long as
+Codex keeps that command running.
+
+Codex runs commands in a login shell (`bash -lc`), so they get your profile's PATH, and
+`dev-server` there is the `~/.local/bin` shim, which runs the version Claude Code has installed.
+Under 1.1.0 (no guard) the first headless run above deleted the probe's entry while the server
+kept answering.
+
+**CLIs on PATH.** Codex (and Grok Build) don't put a plugin's `bin/` on PATH. Shell commands find
+the CLIs only through the shims `roommates link` writes to `~/.local/bin`. `roommates link` now
+also finds plugins only Codex installed (`$CODEX_HOME/plugins/cache/roommates/<plugin>/<version>/`,
+`CODEX_HOME` defaulting to `~/.codex`); a plugin Claude Code also has is used from Claude Code's
+install. Run it once from Codex's copy:
+
+```sh
+~/.codex/plugins/cache/roommates/roommates/*/bin/roommates link
+```
+
+Checked with a `CODEX_HOME` holding roommates, roommates-dev and roommates-browser 1.1.0 and no
+Claude Code install: 1.1.0's `link` found only itself; now it links all 7 CLIs, the `dev-server`
+shim runs Codex's copy, and after `codex plugin remove roommates-dev@roommates` it exits 127 with
+"roommates-dev is not installed (nothing in … or …/plugins/cache/roommates/roommates-dev)".
+
+**The browser MCP server.** Codex doesn't expand `${ROOMMATES_BROWSER_MCP_PORT:-18510}` in a
+plugin's `.mcp.json` (its source, `codex-rs/codex-mcp/src/agent_plugin_config.rs`, doesn't expand
+HTTP URLs), so the server fails with "invalid port number". Claude Code needs the variable, so it
+stays. Give Codex the URL in `~/.codex/config.toml` (use your port if you changed it):
+
+```toml
+[mcp_servers.browser]
+url = "http://localhost:18510/mcp"
+```
+
+`codex mcp list` then shows `http://localhost:18510/mcp` instead of the raw `${…}` text.
+
+**Uninstall** from Codex:
+
+```sh
+codex plugin remove roommates-guards@roommates     # each module you added
+codex plugin marketplace remove roommates
+```
 
 ## Grok Build
 
@@ -132,9 +225,17 @@ hooks, and other Claude plugins.
 Until a roommates release carries this change, the installed plugins (which Grok loads from
 `~/.claude/plugins/marketplaces/roommates`) still have the quiet guards.
 
+**The CLIs and the browser: work** (2026-12-04, headless, roommates 1.1.0). Grok has no sandbox
+that hides processes, so nothing above about Codex applies. Its shell finds the CLIs only through
+the `roommates link` shims (no plugin `bin/` on PATH). `dev-server run` is keyed to the Grok
+session, and `dev-server stop` from that session finds it. End to end with the shared Chrome up
+(`browser-up status`: Chrome 158), in `dontAsk` mode with only `browser-lock` and the browser MCP
+allowed: `browser-lock lock` opened a window for the Grok session's key (`c50beafa`), the model
+selected its tab, opened a local probe page and read its code word from `browser_snapshot`, and
+`browser-lock stop` released the lease and closed the window.
+
 Not checked: interactive (TUI) sessions, where commands may run under Grok's long-lived
-`agent-host` daemon instead of the `grok` process; a skill that calls a roommates CLI; the
-browser MCP in use.
+`agent-host` daemon instead of the `grok` process.
 
 ## Antigravity
 

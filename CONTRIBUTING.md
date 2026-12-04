@@ -83,7 +83,9 @@ call won't be merged.
 4. Add `doctor.py` (one `ok`/`warn`/`fail` line per check, exit 1 on any `fail`) and
    `config.example.toml` (your config sections, commented, defaults shown).
 5. Add tests in `tests/<module>/` and a page in `docs/modules/<module>.md`.
-6. Run `claude plugin validate --strict plugins/<name>` and `scripts/check`.
+6. Run `scripts/check`. Its validate step runs `claude plugin validate --strict` on each plugin
+   and accepts one warning: claude.ai refuses plugins with files in `bin/`, but roommates ships
+   its CLIs there for Claude Code and isn't published on claude.ai. Any other warning fails.
 
 ## Docs
 

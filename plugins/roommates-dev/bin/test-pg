@@ -58,7 +58,8 @@ start. Set ROOMMATES_TEST_PG_ENGINE to a docker-compatible binary to override th
 
 exit codes:
   0  ok
-  1  error (no engine, container did not become ready, migration failed, not running)
+  1  error (no engine, container did not become ready, migration failed, not running, run inside
+     Codex's sandbox)
   2  usage error, or a bare `stop` outside a Claude Code session
 """
 
@@ -480,6 +481,7 @@ def main(argv: list | None = None) -> int:
     if not getattr(args, "fn", None):
         ap.print_help()
         return 2
+    rc.exit_if_sandboxed()
     try:
         cfg = rc.load_config()
     except rc.TomlError as e:

@@ -64,6 +64,7 @@ class Env:
         self.home = str(tmp_path / "home")
         self.claude = os.path.join(self.home, ".claude")
         self.plugins_root = os.path.join(self.claude, "plugins")
+        self.codex_plugins = os.path.join(self.home, ".codex", "plugins")
         self.fakebin = str(tmp_path / "fakebin")
         self.log = str(tmp_path / "calls.log")
         self.state = str(tmp_path / "unit-state")
@@ -90,7 +91,7 @@ class Env:
         }
 
     def subprocess_env(self, **extra) -> dict:
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOMMATES_", "CLAUDE_", "XDG_"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("ROOMMATES_", "CLAUDE_", "XDG_", "CODEX_"))}
         env.update(self.vars)
         env.update(extra)
         return env
@@ -146,6 +147,11 @@ class Env:
                 fh.write(textwrap.dedent(doctor).lstrip("\n"))
         return path
 
+    def make_codex_plugin(self, name: str, version: str = "1.0.0", **kw) -> str:
+        """A plugin as `codex plugin add` leaves it: $CODEX_HOME/plugins/cache/<market>/<name>/<version>/."""
+        market = kw.pop("market", "roommates")
+        return self.make_plugin(name, version, root=os.path.join(self.codex_plugins, "cache", market, name), **kw)
+
     def install(self, name: str, path: str, scope: str = "user", market: str = "roommates", **fields) -> None:
         """Record `path` as the install of name@market in installed_plugins.json."""
         entry = {"scope": scope, "installPath": path, "version": os.path.basename(path), "lastUpdated": "2026-01-01T00:00:00.000Z"}
@@ -188,6 +194,7 @@ def env(tmp_path, monkeypatch) -> Env:
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_PID",
         "CLAUDE_CODE_SESSION_ID",
+        "CODEX_HOME",
         "VISUAL",
         "EDITOR",
     ):

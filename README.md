@@ -41,19 +41,37 @@ versions, and the `postgres:17-alpine` image for `test-pg`.
 
 Codex CLI and Grok Build load these same plugins. Under both, roommates tells their sessions
 apart, and the shell-command guards (memory, self-match, write) work: checked live on Codex
-0.173.0 and Grok Build 2.0.9. The browser, the dev-server and test-pg tools and the session skills
-haven't been run under either yet. `pickup` and the context nudge read Claude Code transcripts
-only. Antigravity isn't supported yet. [docs/harnesses.md](docs/harnesses.md) has what each
-harness gives and what was checked.
+0.173.0 and Grok Build 2.0.9. Under Grok, `dev-server` and the browser work too. The session
+skills haven't been run under either yet. `pickup` and the context nudge read Claude Code
+transcripts only. Antigravity isn't supported yet. [docs/harnesses.md](docs/harnesses.md) has
+what each harness gives and what was checked.
 
 ```sh
 codex plugin marketplace add jakezhiming/roommates
 codex plugin add roommates-guards@roommates     # and any other module
+~/.codex/plugins/cache/roommates/roommates/*/bin/roommates link   # CLIs on PATH, via ~/.local/bin
 ```
 
 Codex asks you to trust the new hooks at its next start. A Codex hook can't ask the user, so
 there a write-guard `ask` rule blocks the command instead, and you run it yourself with `!`.
-Grok Build needs no install step: it loads the plugins you installed in Claude Code.
+Grok Build needs no install step: it loads the plugins you installed in Claude Code. Neither puts
+a plugin's `bin/` on PATH, so the CLIs run through the `roommates link` shims.
+
+Codex's sandbox hides other sessions' processes, keeps roommates' state read-only and blocks
+localhost. Inside it `dev-server`, `test-pg`, `browser-lock` and `worktree-sweep` refuse to run
+(they would mistake every other session for a dead one). With on-request approvals the model asks
+to run them outside the sandbox, or a Codex rule allows them without asking (see
+[docs/harnesses.md](docs/harnesses.md#codexs-sandbox-and-the-roommates-clis)). Codex
+also doesn't expand the port variable in the browser's `.mcp.json`; add this to
+`~/.codex/config.toml`:
+
+```toml
+[mcp_servers.browser]
+url = "http://localhost:18510/mcp"
+```
+
+To uninstall from Codex: `codex plugin remove <name>@roommates` for each module, then
+`codex plugin marketplace remove roommates`.
 
 ## Why I built this
 

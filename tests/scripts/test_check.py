@@ -1,12 +1,15 @@
-"""Tests for scripts/check: step selection and finding scripts by their #! line."""
+"""Tests for scripts/check: step selection, finding scripts by their #! line, and which --strict
+validator warnings fail."""
 
 from __future__ import annotations
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
+import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCRIPT = os.path.join(ROOT, "scripts", "check")
@@ -90,3 +93,48 @@ def test_summary_and_exit_code(monkeypatch, capsys):
     assert "fail  check-links" in out
     assert "failed: check-links" in out
     assert ck.main(["--only", "sync-common,check-links", "--skip", "check-links"]) == 0
+
+
+BIN_WARNING = {
+    "path": "bin",
+    "message": (
+        "claude.ai refuses a plugin with files in its bin/ folder, though Claude Code loads it. "
+        "To publish there, move the files to another folder and run them by path."
+    ),
+    "code": None,
+}
+
+
+def report(*warnings, errors=()):
+    """A `claude plugin validate --strict --json` report shaped like Claude Code 2.1.336's."""
+    return {
+        "success": False,
+        "manifest": {"errors": [], "warnings": []},
+        "contents": [{"errors": list(errors), "warnings": list(warnings)}],
+    }
+
+
+def test_strict_accepts_only_the_bin_folder_warning():
+    assert ck.strict_problems(report(BIN_WARNING)) == []
+    other_bin = {"path": "bin", "message": "bin/browser-up is not executable", "code": None}
+    assert ck.strict_problems(report(BIN_WARNING, other_bin)) == ["warning bin: bin/browser-up is not executable"]
+    field = {"path": "homepage", "message": "Unrecognized field", "code": None}
+    assert ck.strict_problems(report(field)) == ["warning homepage: Unrecognized field"]
+    assert ck.strict_problems(report(BIN_WARNING, errors=[{"path": "name", "message": "Required"}])) == ["error name: Required"]
+
+
+def test_validate_strict_falls_back_to_the_json_report(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(ck, "sh", lambda cmd, cwd=ck.ROOT: calls.append(cmd) or 1)
+    answer = {"report": report(BIN_WARNING)}
+    monkeypatch.setattr(ck.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout=json.dumps(answer["report"]), returncode=1))
+    assert ck.validate_strict("plugins/roommates-dev") is True
+    assert "accepted bin/ one" in capsys.readouterr().out
+    answer["report"] = report(BIN_WARNING, {"path": "x", "message": "y"})
+    assert ck.validate_strict("plugins/roommates-dev") is False
+    answer["report"] = {}
+    assert ck.validate_strict("plugins/roommates-dev") is False
+    monkeypatch.setattr(ck.subprocess, "run", lambda *a, **k: types.SimpleNamespace(stdout="not json", returncode=1))
+    assert ck.validate_strict("plugins/roommates-dev") is False
+    monkeypatch.setattr(ck, "sh", lambda cmd, cwd=ck.ROOT: 0)
+    assert ck.validate_strict("plugins/roommates-dev") is True
