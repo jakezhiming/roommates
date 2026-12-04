@@ -68,6 +68,23 @@ def test_shim_fails_clearly_after_uninstall(env, alpha, cli):
     assert r.stdout == ""
 
 
+def test_link_finds_codex_installs(env, cli):
+    """A plugin installed only by Codex gets shims that follow Codex's updates and fail clearly
+    after `codex plugin remove`, which deletes the folder."""
+    old = env.make_codex_plugin("roommates-alpha", "1.0.0", clis=("alpha-cli",))
+    code, out, err = cli("link")
+    assert code == 0, err
+    assert "link  ~/.local/bin/alpha-cli -> roommates-alpha\n" in out  # not pinned: found again at run time
+    shim = os.path.join(env.bin_dir, "alpha-cli")
+    assert run_shim(env, "sh", shim, "x").stdout == "roommates-alpha 1.0.0 alpha-cli x\n"
+    env.make_codex_plugin("roommates-alpha", "1.1.0", clis=("alpha-cli",))
+    shutil.rmtree(old)
+    assert run_shim(env, "sh", shim).stdout.startswith("roommates-alpha 1.1.0 ")
+    shutil.rmtree(os.path.join(env.codex_plugins, "cache", "roommates", "roommates-alpha"))
+    r = run_shim(env, "sh", shim)
+    assert r.returncode == 127 and "roommates shim: roommates-alpha is not installed" in r.stderr
+
+
 def test_shim_passes_stdin_and_exit_code(env, cli):
     path = env.make_plugin("roommates-alpha", "1.0.0")
     env.write_exe(os.path.join(path, "bin", "echo-in"), "#!/bin/sh\ncat\nexit 3\n")

@@ -56,7 +56,7 @@ session key, so name the servers, or use --cwd DIR or --all.
 
 exit codes:
   0  ok
-  1  error (wait timed out, no such server, command failed to start)
+  1  error (wait timed out, no such server, command failed to start, run inside Codex's sandbox)
   2  usage error, or a bare `stop` outside a Claude Code session
   3  the port is taken, or this session already runs a server with that name
   run exits with the server's own exit code once it stops.
@@ -257,11 +257,13 @@ def entry_alive(d: dict) -> bool:
 
 
 def live_entries(reg: rc.Leases) -> list:
-    """Live servers, oldest first. Dead entries are removed on the way."""
+    """Live servers, oldest first. Dead entries are removed on the way, except inside an agent
+    sandbox, where every other session's server would look dead."""
     out = []
+    boxed = bool(rc.sandbox())
     with reg.locked():
         for d in reg.all():
-            if entry_alive(d):
+            if boxed or entry_alive(d):
                 out.append(d)
             else:
                 reg.remove(d["key"])
@@ -747,6 +749,7 @@ def main(argv: list | None = None) -> int:
     if not getattr(args, "fn", None):
         ap.print_help()
         return 2
+    rc.exit_if_sandboxed()
     return args.fn(args)
 
 

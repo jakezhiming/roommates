@@ -5,6 +5,11 @@ Claude Code copies each plugin into a versioned cache folder
 `~/.claude/plugins/installed_plugins.json`. The folder changes on every update, so anything
 outside a session (a shim, a service) must look it up at run time. `RESOLVER` does that lookup;
 the same source runs inside every shim and in-process here, so both always agree.
+
+Codex CLI installs from the same marketplace into `$CODEX_HOME/plugins/cache/<marketplace>/
+<plugin>/<version>/` (CODEX_HOME defaults to ~/.codex) and removes that folder on `codex plugin
+remove`, so the folder itself is the record. A plugin Claude Code has is used from there; one
+only Codex has, from Codex's cache.
 """
 
 from __future__ import annotations
@@ -50,9 +55,20 @@ def plugins_root():
     return os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "plugins")
 
 
+def codex_plugins_root():
+    return os.path.join(os.environ.get("CODEX_HOME") or os.path.expanduser("~/.codex"), "plugins")
+
+
+def codex_install(plugin, market="roommates"):
+    # The newest version of `plugin` in the Codex plugin cache, or None.
+    dirs = glob.glob(os.path.join(codex_plugins_root(), "cache", market, plugin, "*", ".claude-plugin", "plugin.json"))
+    dirs = [os.path.dirname(os.path.dirname(f)) for f in dirs]
+    return max(dirs, key=_vkey).rstrip("/") if dirs else None
+
+
 def resolve(plugin, market="roommates", pinned=""):
     # Returns (path, None) or (None, why). A pinned path (a checkout) wins; otherwise the
-    # install Claude Code recorded, else the newest version folder in its cache.
+    # install Claude Code recorded, else the newest version folder in its cache, else the Codex one.
     if pinned:
         if os.path.isfile(os.path.join(pinned, ".claude-plugin", "plugin.json")):
             return pinned, None
@@ -70,9 +86,12 @@ def resolve(plugin, market="roommates", pinned=""):
         if isinstance(entries, dict):
             entries = [entries]
         if not entries:
+            codex = codex_install(plugin, market)
+            if codex:
+                return codex, None
             return None, (
-                plugin + " is not installed (" + key + " is not in installed_plugins.json). Install it with: claude plugin install "
-                + key + ", or remove the shims with: roommates link --remove"
+                plugin + " is not installed (" + key + " is not in installed_plugins.json, nor in Codex). Install it with: "
+                "claude plugin install " + key + ", or remove the shims with: roommates link --remove"
             )
         live = [e for e in entries if isinstance(e, dict) and os.path.isdir(str(e.get("installPath") or ""))]
         live.sort(key=lambda e: (e.get("scope") == "user", str(e.get("lastUpdated") or "")), reverse=True)
@@ -81,7 +100,13 @@ def resolve(plugin, market="roommates", pinned=""):
     dirs = [d for d in glob.glob(os.path.join(root, "cache", market, plugin, "*")) if os.path.isdir(d)]
     if dirs:
         return max(dirs, key=_vkey).rstrip("/"), None
-    return None, plugin + " is not installed (nothing in " + os.path.join(root, "cache", market, plugin) + ")"
+    codex = codex_install(plugin, market)
+    if codex:
+        return codex, None
+    return None, (
+        plugin + " is not installed (nothing in " + os.path.join(root, "cache", market, plugin) + " or "
+        + os.path.join(codex_plugins_root(), "cache", market, plugin) + ")"
+    )
 """
 
 RESOLVER_MAIN = (
@@ -99,11 +124,12 @@ _ns: dict = {}
 exec(compile(RESOLVER, "<roommates resolver>", "exec"), _ns)
 resolve = _ns["resolve"]
 plugins_root = _ns["plugins_root"]
+codex_plugins_root = _ns["codex_plugins_root"]
 version_key = _ns["_vkey"]
 
 
 class Plugin:
-    """One roommates plugin folder. `source`: installed | cache | dir | checkout | self."""
+    """One roommates plugin folder. `source`: installed | cache | codex | dir | checkout | self."""
 
     def __init__(self, name: str, path: str, version: str = "", source: str = "installed", market: str = MARKETPLACE):
         self.name = name
@@ -219,6 +245,21 @@ def from_cache(root: str | None = None) -> list:
     return [Plugin(n, d, "", "cache", m) for n, (_, d, m) in sorted(best.items())]
 
 
+def from_codex(root: str | None = None) -> list:
+    """The newest version of every roommates* plugin in Codex's plugin cache, roommates
+    marketplace only (the one a shim looks in)."""
+    root = root or codex_plugins_root()
+    best: dict = {}
+    for f in glob.glob(os.path.join(root, "cache", MARKETPLACE, "roommates*", "*", ".claude-plugin", "plugin.json")):
+        d = os.path.dirname(os.path.dirname(f))
+        name = os.path.basename(os.path.dirname(d))
+        if not is_roommates(name) or manifest(d).get("name", name) != name:
+            continue
+        if name not in best or version_key(d) > version_key(best[name]):
+            best[name] = d
+    return [Plugin(n, d, "", "codex") for n, d in sorted(best.items())]
+
+
 def from_dir(d: str, source: str = "dir") -> list:
     """A plugin folder, or a folder of plugin folders (a checkout's plugins/)."""
     d = os.path.abspath(os.path.expanduser(d))
@@ -236,12 +277,15 @@ def from_dir(d: str, source: str = "dir") -> list:
 
 def discover(plugin_dirs: list | None = None, from_checkout: bool = False, include_self: bool = True) -> list:
     """Every roommates plugin to act on, in ORDER. Installed ones (installed_plugins.json, else the
-    cache), then --plugin-dir and --from-checkout folders, which win on a name clash. This plugin
-    itself is always included, so the core works from a checkout with nothing installed."""
+    cache), then those only Codex has installed, then --plugin-dir and --from-checkout folders,
+    which win on a name clash. This plugin itself is always included, so the core works from a
+    checkout with nothing installed."""
     found: dict = {}
     listed = from_installed_json()
     for p in listed if listed is not None else from_cache():
         found[p.name] = p
+    for p in from_codex():
+        found.setdefault(p.name, p)
     if from_checkout:
         d = checkout_plugins_dir()
         if d is None:

@@ -919,6 +919,68 @@ def session_key(sid: str | None = None) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
+# Agent sandboxes that hide other sessions' processes
+# ---------------------------------------------------------------------------------------------
+#
+# Codex runs each command of a sandboxed session in a fresh PID namespace (bubblewrap on Linux,
+# with Codex's own `codex-linux-sandbox` helper as PID 1), so only that command's few processes
+# are visible: every other session's pid looks dead, and a sweep would remove live leases and
+# dev-server entries. The state folders are read-only there and localhost is blocked as well.
+#
+# A PID namespace other than the kernel's first one is not enough to tell: every WSL2 distro runs
+# in its own (Docker's --pid=host shows the same one), and so does every container, and in both
+# the agent and its peers share it. What gives the sandbox away is its PID 1. On macOS Codex uses
+# Seatbelt instead and sets CODEX_SANDBOX=seatbelt in the commands it runs (not run here).
+
+INITIAL_PID_NS = 0xEFFFFFFC  # 4026531836, PROC_PID_INIT_INO in the kernel's proc_ns.h
+# PID 1 of such a sandbox -> its name. Plain bubblewrap is there because it hides the host's
+# processes just the same (a Codex that runs the system bwrap, or another agent's sandbox).
+SANDBOX_INITS = {"codex-linux-sandbox": "Codex's sandbox", "bwrap": "a bubblewrap sandbox"}
+_sandbox: list = []  # cached answer
+
+
+def sandbox(proc: str = "/proc") -> str:
+    """The name of the agent sandbox this process runs in, when it hides the other sessions'
+    processes ("Codex's sandbox"), else ''. `proc` is for tests."""
+    if proc == "/proc" and _sandbox:
+        return _sandbox[0]
+    found = ""
+    if os.environ.get("CODEX_SANDBOX"):
+        found = SANDBOX_INITS["codex-linux-sandbox"]
+    elif sys.platform.startswith("linux"):
+        try:
+            ns = os.stat(os.path.join(proc, "self", "ns", "pid")).st_ino
+        except OSError:
+            ns = INITIAL_PID_NS
+        if ns != INITIAL_PID_NS:
+            try:
+                with open(os.path.join(proc, "1", "cmdline"), "rb") as fh:
+                    init = fh.read().split(b"\0")[0].decode("utf-8", "replace")
+            except OSError:
+                init = ""
+            found = SANDBOX_INITS.get(os.path.basename(init), "")
+    if proc == "/proc":
+        _sandbox.append(found)
+    return found
+
+
+SANDBOX_HELP = (
+    "can't run inside {box}: it hides the other sessions' processes (so their servers, databases and "
+    "browser windows would look abandoned), keeps roommates' state folders read-only and blocks localhost. "
+    "Run this exact command outside the sandbox: request escalated permissions for it (the user approves), "
+    "or ask the user to run it in their own terminal. Don't work around this."
+)
+
+
+def exit_if_sandboxed() -> None:
+    """For CLIs that read or change other sessions' leases: exit 1 with SANDBOX_HELP inside an
+    agent sandbox, where they can't tell a live session from a dead one."""
+    box = sandbox()
+    if box:
+        die(SANDBOX_HELP.format(box=box))
+
+
+# ---------------------------------------------------------------------------------------------
 # Leases
 # ---------------------------------------------------------------------------------------------
 
@@ -1003,7 +1065,10 @@ class Leases:
 
     def sweep(self, on_dead: Callable[[dict], None] | None = None) -> list:
         """Remove leases whose owner is gone; call `on_dead(lease)` first for cleanup (its
-        exceptions are swallowed so one bad lease can't block the rest). Returns the dead ones."""
+        exceptions are swallowed so one bad lease can't block the rest). Returns the dead ones.
+        Inside an agent sandbox (see sandbox()) no owner can be judged, so nothing is removed."""
+        if sandbox():
+            return []
         dead = [d for d in self.all() if not self.is_live(d)]
         for d in dead:
             if on_dead:

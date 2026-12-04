@@ -332,6 +332,7 @@ def main(argv: list | None = None) -> int:
     ap.add_argument("--root", action="append", help="directory holding git repos (repeatable; replaces worktree_roots)")
     ap.add_argument("--min-age", type=float, help="minutes with no change before removal (default 60)")
     a = ap.parse_args(argv)
+    rc.exit_if_sandboxed()  # every session there would look dead, so its worktree would look finished
     try:
         cfg = rc.load_config()
     except rc.TomlError as e:

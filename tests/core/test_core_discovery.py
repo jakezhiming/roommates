@@ -135,6 +135,52 @@ def test_repo_checkout_is_detected():
     assert names[0] == "roommates" and "roommates-guards" in names
 
 
+def test_codex_only_plugin_is_found(env):
+    """A plugin only Codex installed: found in Codex's cache, newest version, roommates marketplace only."""
+    env.make_codex_plugin("roommates-alpha", "1.0.0")
+    newest = env.make_codex_plugin("roommates-alpha", "1.10.0")
+    env.make_codex_plugin("roommates-beta", "1.0.0", market="a-fork")
+    os.makedirs(os.path.join(env.codex_plugins, "cache", "roommates", "roommates-alpha", "2.0.0"))  # no plugin.json: half-copied
+    assert cp.resolve("roommates-alpha") == (newest, None)
+    assert [(p.name, p.path, p.source) for p in cp.from_codex()] == [("roommates-alpha", newest, "codex")]
+    got = {p.name: p for p in cp.discover()}
+    assert got["roommates-alpha"].source == "codex" and not got["roommates-alpha"].pinned
+    assert "roommates-beta" not in got
+
+
+def test_codex_used_when_claude_lists_other_plugins(env):
+    """installed_plugins.json exists (Claude has some roommates plugins) but not this one."""
+    a = env.make_plugin("roommates-alpha", "1.0.0")
+    env.install("roommates-alpha", a)
+    b = env.make_codex_plugin("roommates-beta", "1.0.0")
+    assert cp.resolve("roommates-beta") == (b, None)
+    assert {p.name: p.path for p in cp.discover(include_self=False)} == {"roommates-alpha": a, "roommates-beta": b}
+
+
+def test_claude_install_wins_over_codex(env):
+    a = env.make_plugin("roommates-alpha", "1.0.0")
+    env.install("roommates-alpha", a)
+    env.make_codex_plugin("roommates-alpha", "9.0.0")
+    assert cp.resolve("roommates-alpha") == (a, None)
+    assert [p.path for p in cp.discover(include_self=False)] == [a]
+    env.uninstall("roommates-alpha")  # removed from Claude Code: Codex's copy takes over
+    assert cp.resolve("roommates-alpha")[0].endswith(os.path.join(".codex", "plugins", "cache", "roommates", "roommates-alpha", "9.0.0"))
+
+
+def test_codex_home_is_honoured(env, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "alt-codex"))
+    d = env.make_plugin(
+        "roommates-alpha", "1.0.0", root=str(tmp_path / "alt-codex" / "plugins" / "cache" / "roommates" / "roommates-alpha")
+    )
+    env.make_codex_plugin("roommates-alpha", "2.0.0")  # under ~/.codex: not looked at
+    assert cp.resolve("roommates-alpha") == (d, None)
+
+
+def test_not_installed_anywhere_names_both_places(env):
+    path, why = cp.resolve("roommates-alpha")
+    assert path is None and os.path.join(".claude", "plugins", "cache") in why and os.path.join(".codex", "plugins", "cache") in why
+
+
 def test_resolver_fits_in_single_quotes():
     assert "'" not in cp.RESOLVER_MAIN
 
