@@ -112,8 +112,22 @@ def test_doctor_lines_and_exit_code(env):
     names = [x.split()[1].rstrip(":") for x in lines]
     for check in ("python", "config", "node", "files", "chrome", "cdp", "playwright-mcp", "mcp-server", "mcp-port"):
         assert check in names
-    assert "warn cdp: nothing answers" in r.stdout and "warn mcp-port" in r.stdout
+    assert "cdp: nothing answers" in r.stdout and "warn mcp-port" in r.stdout
     assert r.returncode == (1 if "fail " in r.stdout else 0)
+
+
+def test_doctor_chrome_not_running_is_ok_when_chrome_is_installed(env):
+    # Between uses nothing answers on the CDP port; that is normal while there is a Chrome to start.
+    env.config({"cdp_host": "127.0.0.1", "cdp_port": free_port(), "chrome": "/opt/fake/chrome"})
+    assert "ok cdp: nothing answers on http://127.0.0.1:" in run_doctor(env).stdout
+
+
+def test_doctor_chrome_not_running_warns_without_a_chrome(env):
+    env.config({"cdp_host": "127.0.0.1", "cdp_port": free_port()})
+    r = env.run(os.path.join(PLUGIN, "doctor.py"), env={"PATH": os.path.dirname(sys.executable)})
+    if "ok chrome:" in r.stdout:
+        pytest.skip("a Chrome sits next to this Python")
+    assert "warn cdp: nothing answers" in r.stdout
 
 
 def test_doctor_fails_on_bad_config_and_missing_files(env, tmp_path):

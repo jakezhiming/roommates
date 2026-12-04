@@ -21,6 +21,10 @@ flag is called out under **Changed**.
 
 ### Changed
 
+- browser: `roommates doctor` no longer warns just because the dedicated Chrome isn't running.
+  That is the normal state between uses (the browser skill runs `browser-up` when a session needs
+  it), so a healthy machine always showed one warning. It still warns when there is no Chrome to
+  start.
 - memory: `stop-idle-sessions` no longer stops the same chat over and over when the Claude
   desktop app reopens it. The app restarts the process of a chat open in a tab or split, often
   minutes after it was stopped, so each stop freed its memory only until the restart. A session
