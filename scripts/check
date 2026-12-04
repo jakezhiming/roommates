@@ -168,13 +168,47 @@ def step_check_links(args) -> Result:
     return ("ok", "") if rc == 0 else ("fail", "")
 
 
+def accepted_warning(w: dict) -> bool:
+    """A `--strict` warning roommates accepts on purpose. Only one: claude.ai won't take a plugin
+    with files in bin/, but roommates ships its CLIs there for Claude Code, which puts bin/ on
+    PATH, and it isn't published on claude.ai. Any other warning, on bin/ or anywhere, still fails."""
+    return w.get("path") == "bin" and "bin/ folder" in str(w.get("message") or "")
+
+
+def strict_problems(report: dict) -> list[str]:
+    """The errors and warnings in a `claude plugin validate --strict --json` report that should
+    fail the check: every error, and every warning accepted_warning() doesn't cover."""
+    out = []
+    for part in [report.get("manifest") or {}] + list(report.get("contents") or []):
+        out += [f"error {e.get('path')}: {e.get('message')}" for e in part.get("errors") or []]
+        out += [f"warning {w.get('path')}: {w.get('message')}" for w in part.get("warnings") or [] if not accepted_warning(w)]
+    return out
+
+
+def validate_strict(rel: str) -> bool:
+    """`claude plugin validate --strict` on one plugin, passing when its only warnings are ones
+    accepted_warning() covers. True when the plugin passes."""
+    if sh(["claude", "plugin", "validate", "--strict", rel]) == 0:
+        return True
+    r = subprocess.run(["claude", "plugin", "validate", "--strict", "--json", rel], cwd=ROOT, capture_output=True, text=True, check=False)
+    try:
+        report = json.loads(r.stdout)
+    except ValueError:
+        return False
+    problems = strict_problems(report)
+    if problems or not (report.get("manifest") or report.get("contents")):
+        return False
+    print(f"  {rel}: passes; its only --strict warning is the accepted bin/ one (see accepted_warning in scripts/check)")
+    return True
+
+
 def step_validate(args) -> Result:
     if not tool("claude"):
         return "skip", "claude CLI not installed"
     bad = sh(["claude", "plugin", "validate", "."]) != 0
     plugins = sorted(os.path.dirname(p) for p in glob.glob(os.path.join(ROOT, "plugins", "*", ".claude-plugin")))
     for p in plugins:
-        bad = sh(["claude", "plugin", "validate", "--strict", os.path.relpath(p, ROOT)]) != 0 or bad
+        bad = not validate_strict(os.path.relpath(p, ROOT)) or bad
     return ("fail", "") if bad else ("ok", f"marketplace + {len(plugins)} plugin(s)")
 
 
