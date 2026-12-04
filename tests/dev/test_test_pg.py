@@ -307,3 +307,106 @@ def test_bare_stop_inside_a_session_is_unchanged(denv, fake_engine, h):
     denv.run("test-pg", "start")
     r = denv.run("test-pg", "stop")
     assert r.returncode == 0 and f"removed {NAME}" in r.stdout
+
+
+# --- memory kills: the data and WAL live in RAM, inside the container's memory cap -------------
+
+
+def set_oom(fake_engine, name: str = NAME, **fields) -> None:
+    state = fake_engine.containers()
+    state[name].update(fields)
+    fake_engine.save(state)
+
+
+def cgroup_reads(fake_engine) -> int:
+    return fake_engine.verbs().count("exec cat")
+
+
+def test_start_caps_the_wal_and_takes_the_project_memory(denv, fake_engine, h, tmp_path):
+    port_range(denv, h)
+    repo = tmp_path / "repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".roommates.toml").write_text('[test_pg]\nmemory = "4g"\n')
+    assert denv.run("test-pg", "start", cwd=str(repo)).returncode == 0
+    argv = " ".join(fake_engine.containers()[NAME]["argv"])
+    assert "--memory 4g" in argv and "-c max_wal_size=128MB -c min_wal_size=32MB" in argv
+
+
+def test_ls_shows_memory_kills_v2_and_v1(denv, fake_engine, h):
+    port_range(denv, h)
+    denv.run("test-pg", "start")
+    denv.run("test-pg", "start", "--name", "old")
+    set_oom(fake_engine, oom_kills=2, oom_killed=True)
+    set_oom(fake_engine, "roommates-test-pg-old", oom_kills=1, cgroup="v1")
+    before = cgroup_reads(fake_engine)
+    r = denv.run("test-pg", "ls")
+    assert r.returncode == 0, r.stderr
+    assert cgroup_reads(fake_engine) - before == 2  # one read per running container
+    row = next(ln for ln in r.stdout.splitlines() if ln.startswith(NAME))
+    assert row.endswith("running, 2 killed for memory")
+    assert "outgrew its memory cap" in r.stderr and "[dev.test_pg] memory" in r.stderr
+    rows = {x["name"]: x for x in json.loads(denv.run("test-pg", "ls", "--json").stdout)}
+    assert (rows[NAME]["oom_kills"], rows[NAME]["oom_killed"], rows[NAME]["memory"]) == (2, True, "1g")
+    assert rows["roommates-test-pg-old"]["oom_kills"] == 1
+
+
+def test_no_kills_and_unreadable_cgroups_stay_quiet(denv, fake_engine, h):
+    port_range(denv, h)
+    denv.run("test-pg", "start")
+    for fields, want in (({"oom_kills": 0}, 0), ({"oom_kills": None}, None), ({"oom_kills": 3, "exec_fails": True}, None)):
+        set_oom(fake_engine, **fields)
+        r = denv.run("test-pg", "ls")
+        assert r.returncode == 0 and r.stderr == "" and r.stdout.splitlines()[-1].endswith(" running")
+        [row] = json.loads(denv.run("test-pg", "ls", "--json").stdout)
+        assert row["oom_kills"] == want and row["oom_killed"] is False
+        d = denv.run("test-pg", "dsn")
+        assert d.returncode == 0 and d.stderr == "" and d.stdout.startswith("postgresql://")
+    set_oom(fake_engine, oom_kills=None, exec_fails=False)
+    r = denv.run("test-pg", "start")
+    assert r.returncode == 0 and "memory" not in r.stderr
+
+
+def test_dsn_and_reusing_start_warn_once_each(denv, fake_engine, h):
+    port_range(denv, h)
+    denv.run("test-pg", "start")
+    set_oom(fake_engine, oom_kills=2, oom_killed=True)
+    before = cgroup_reads(fake_engine)
+    r = denv.run("test-pg", "dsn")
+    assert r.returncode == 0 and r.stdout.startswith("postgresql://") and "\n" not in r.stdout.strip()
+    assert cgroup_reads(fake_engine) - before == 1
+    assert f"postgres in {NAME} was killed for memory 2 times (cap 1g)" in r.stderr
+    assert "server closed the connection unexpectedly" in r.stderr and "test-pg stop and start again" in r.stderr
+    r = denv.run("test-pg", "start")
+    assert r.returncode == 0 and "reusing it" in r.stderr and "killed for memory 2 times" in r.stderr
+    assert r.stderr.count("killed for memory") == 1
+    set_oom(fake_engine, oom_kills=1)
+    assert "killed for memory once" in denv.run("test-pg", "dsn").stderr
+
+
+def test_engine_flag_alone_still_warns(denv, fake_engine, h):
+    # The cgroup can't be read, but the engine saw a kill (Docker sets OOMKilled for any of them).
+    port_range(denv, h)
+    denv.run("test-pg", "start")
+    set_oom(fake_engine, oom_killed=True)
+    r = denv.run("test-pg", "dsn")
+    assert r.returncode == 0 and f"a process in {NAME} was killed for memory (cap 1g)" in r.stderr
+    assert denv.run("test-pg", "ls").stdout.splitlines()[-1].endswith("running, killed for memory")
+
+
+def test_start_replaces_a_container_stopped_for_memory(denv, fake_engine, h):
+    port_range(denv, h)
+    denv.run("test-pg", "start")
+    set_oom(fake_engine, running=False, oom_killed=True)
+    assert denv.run("test-pg", "ls").stdout.splitlines()[-1].endswith("stopped, killed for memory")
+    before = cgroup_reads(fake_engine)
+    r = denv.run("test-pg", "start")
+    assert r.returncode == 0, r.stderr
+    assert f"{NAME} was stopped by the kernel for memory (cap 1g)" in r.stderr and "starting a new one" in r.stderr
+    assert cgroup_reads(fake_engine) == before  # nothing to read in a stopped container
+    assert fake_engine.containers()[NAME]["running"]
+
+
+def test_container_killed_for_memory_before_ready(denv, fake_engine, h):
+    port_range(denv, h)
+    r = denv.run("test-pg", "start", env={"FAKE_ENGINE_EXITS": "oom"})
+    assert r.returncode == 1 and "was killed for memory before it was ready" in r.stderr

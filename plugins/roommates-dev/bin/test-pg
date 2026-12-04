@@ -9,6 +9,10 @@
 Each session gets its own container (Docker or Podman) with its data on tmpfs, a memory cap and a
 port from a fixed range on 127.0.0.1. The user and password are postgres/postgres: the server
 only listens on 127.0.0.1 and holds nothing you'd miss.
+
+The data and WAL live in RAM and count against the memory cap. When they outgrow it, the kernel
+kills a postgres process: every open connection drops ("server closed the connection
+unexpectedly") and postgres restarts. `ls`, `dsn` and a reusing `start` say when that happened.
 """
 
 from __future__ import annotations
@@ -55,6 +59,11 @@ The migration command runs from the project root with DATABASE_URL, PGHOST, PGPO
 PGPASSWORD and PGDATABASE set, so the current branch's migrations are what gets applied.
 Containers older than max_age_hours, and those of sessions that have ended, are removed on every
 start. Set ROOMMATES_TEST_PG_ENGINE to a docker-compatible binary to override the engine.
+
+A database that outgrows its memory cap gets postgres killed by the kernel. `ls` shows the count
+per container, and `dsn` and a reusing `start` warn on stderr. Raise the cap with
+[dev.test_pg] memory, or [test_pg] memory in the project's .roommates.toml, then stop and start
+again: the cap is fixed when the container is created.
 
 exit codes:
   0  ok
@@ -125,7 +134,9 @@ class Engine:
         return p
 
     def containers(self) -> list:
-        """Every test-pg container (any session): [{name, running, labels}]."""
+        """Every test-pg container (any session): [{name, running, oom_killed, memory, labels}].
+        `oom_killed` is the engine's flag that the kernel killed a process in it for memory (Docker
+        sets it even when only a postgres backend died); `memory` is the cap in bytes, 0 if none."""
         names = self.call("ps", "-a", "--filter", f"label={LABEL}", "--format", "{{.Names}}").stdout.split()
         if not names:
             return []
@@ -141,6 +152,8 @@ class Engine:
                 {
                     "name": str(c.get("Name", "")).lstrip("/"),
                     "running": bool((c.get("State") or {}).get("Running")),
+                    "oom_killed": bool((c.get("State") or {}).get("OOMKilled")),
+                    "memory": int((c.get("HostConfig") or {}).get("Memory") or 0),
                     "labels": labels,
                 }
             )
@@ -207,20 +220,61 @@ def reap(eng: Engine, s: dict, leases: rc.Leases, keep: str) -> None:
 
 def wait_ready(eng: Engine, name: str, timeout: int) -> None:
     deadline = time.time() + timeout
-    exited = False
+    exited = oom = False
     while time.time() < deadline:
         if eng.call("exec", name, "pg_isready", "-q", "-U", "postgres", "-h", "127.0.0.1", check=False).returncode == 0:
             return
-        state = eng.call("inspect", "-f", "{{.State.Running}}", name, check=False).stdout.strip()
-        if state == "false":
+        state = eng.call("inspect", "-f", "{{.State.Running}} {{.State.OOMKilled}}", name, check=False).stdout.split()
+        if state[:1] == ["false"]:
             exited = True
+            oom = state[1:2] == ["true"]
             break
         time.sleep(0.5)
     logs = eng.call("logs", "--tail", "20", name, check=False)
     sys.stderr.write((logs.stdout or "") + (logs.stderr or ""))
+    if exited and oom:
+        rc.die(f"{name} was killed for memory before it was ready: raise [dev.test_pg] memory")
     if exited:
         rc.die(f"{name} exited before it was ready (its last log lines are above)")
     rc.die(f"{name} did not become ready within {timeout}s")
+
+
+# cgroup v2, then v1; both have an `oom_kill N` line. `cat` prints the one that exists.
+OOM_FILES = ("/sys/fs/cgroup/memory.events", "/sys/fs/cgroup/memory/memory.oom_control")
+
+
+def oom_kills(eng: Engine, name: str) -> int | None:
+    """How many processes the kernel has killed for memory in a running container, from its
+    cgroup; None when that can't be read (no memory controller, an engine without exec)."""
+    p = eng.call("exec", name, "cat", *OOM_FILES, check=False)
+    m = re.search(r"^oom_kill (\d+)$", p.stdout or "", re.M)
+    return int(m.group(1)) if m else None
+
+
+def size(n: int) -> str:
+    for unit, b in (("g", 1 << 30), ("m", 1 << 20), ("k", 1 << 10)):
+        if n >= b and n % b == 0:
+            return f"{n // b}{unit}"
+    return f"{n}b"
+
+
+FIX_HINT = "raise [dev.test_pg] memory (or [test_pg] memory in .roommates.toml), then test-pg stop and start again"
+
+
+def oom_note(c: dict, kills: int | None) -> str:
+    """One line on memory kills in container `c` ('' when there were none), for stderr."""
+    cap = f"cap {size(c['memory'])}" if c["memory"] else "no cap"
+    if not c["running"] and c["oom_killed"]:
+        return f"{c['name']} was stopped by the kernel for memory ({cap}); {FIX_HINT}"
+    if kills:
+        times = "once" if kills == 1 else f"{kills} times"
+        return (
+            f"postgres in {c['name']} was killed for memory {times} ({cap}): every open connection dropped "
+            f'("server closed the connection unexpectedly"); {FIX_HINT}'
+        )
+    if kills is None and c["oom_killed"]:
+        return f"a process in {c['name']} was killed for memory ({cap}); {FIX_HINT}"
+    return ""
 
 
 DATA_ROOT = "/var/lib/postgresql"
@@ -296,6 +350,7 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
     if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", db):
         rc.die(f"bad database name {db!r}: letters, digits and _ only", 2)
     mig = args.migrate if args.migrate is not None else rc.get(proj, "test_pg.migrate", "")
+    memory = str(rc.get(proj, "test_pg.memory", s["memory"]))
     eng = Engine(engine_path(str(s["engine"])), args.dry_run)
     name = container_name(args.name or rc.session_key())
     leases = rc.Leases("test-pg")
@@ -307,8 +362,13 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
         if c and c["running"]:
             port = int(label(c, "port"))
             say(f"{name} already running on port {port}, {'would reuse' if args.dry_run else 'reusing'} it")
+            note = oom_note(c, oom_kills(eng, name))
+            if note:
+                say(note)
         else:
             if c:
+                if c["oom_killed"]:
+                    say(oom_note(c, None) + "; starting a new one")
                 eng.call("rm", "-f", name, check=False, mutating=True)
             used = {int(label(x, "port", "0") or 0) for x in existing.values()}
             port = pick_port(s, used)
@@ -334,7 +394,7 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
                 f"127.0.0.1:{port}:5432",
                 *[arg for m in data_mounts(eng, str(s["image"])) for arg in ("--tmpfs", m)],
                 "--memory",
-                str(s["memory"]),
+                memory,
                 "--shm-size",
                 "256m",
                 str(s["image"]),
@@ -344,6 +404,13 @@ def cmd_start(args: argparse.Namespace, cfg: dict) -> int:
                 "synchronous_commit=off",
                 "-c",
                 "full_page_writes=off",
+                # The WAL sits on the same tmpfs, inside the memory cap. Postgres' default lets it
+                # grow to 1 GB between checkpoints, which halves the data that fits; checkpoints
+                # are cheap here (fsync is off).
+                "-c",
+                "max_wal_size=128MB",
+                "-c",
+                "min_wal_size=32MB",
                 mutating=True,
             )
         if not args.dry_run:
@@ -375,6 +442,9 @@ def cmd_dsn(args: argparse.Namespace, cfg: dict) -> int:
     c = find(eng, name)
     if not c or not c["running"]:
         rc.die(f"{name} is not running: test-pg start" + (f" --name {args.name}" if args.name else ""))
+    note = oom_note(c, oom_kills(eng, name))
+    if note:
+        say(note)
     lease = rc.Leases("test-pg").read(name) or {}
     print(dsn(label(c, "port"), lease.get("db") or s["db"]))
     return 0
@@ -402,6 +472,9 @@ def cmd_ls(args: argparse.Namespace, cfg: dict) -> int:
                 "running": c["running"],
                 "age_hours": round(age / 3600, 1),
                 "project": label(c, "project"),
+                "memory": size(c["memory"]) if c["memory"] else "",
+                "oom_kills": oom_kills(eng, c["name"]) if c["running"] else None,
+                "oom_killed": c["oom_killed"],
             }
         )
     if args.json:
@@ -414,7 +487,14 @@ def cmd_ls(args: argparse.Namespace, cfg: dict) -> int:
     for r in rows:
         sess = r["session"] + ("*" if r["this_session"] else "")
         status = "running" if r["running"] else "stopped"
+        if r["oom_kills"]:
+            status += f", {r['oom_kills']} killed for memory"
+        elif r["oom_killed"]:
+            status += ", killed for memory"
         print(f"{r['name']:<34} {sess:<10} {r['port']:<6} {r['db'] or '-':<12} {r['age_hours']:<6g} {status}")
+    if any(r["oom_kills"] or r["oom_killed"] for r in rows):
+        sys.stdout.flush()
+        say(f"a database outgrew its memory cap and postgres was killed; {FIX_HINT}")
     return 0
 
 

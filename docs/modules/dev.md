@@ -147,8 +147,11 @@ DSN=postgresql://postgres:postgres@127.0.0.1:55400/test
 
 - Docker or Podman (`[dev.test_pg] engine`, default: whichever is installed, Docker first).
 - The data directory is tmpfs, so nothing touches disk and `stop` leaves nothing behind. The
-  container has a memory cap (`memory = "1g"`), and the tmpfs counts against it. Postgres runs
-  with `fsync`, `synchronous_commit` and `full_page_writes` off: it's a test database.
+  container has a memory cap (`memory = "1g"`, or `[test_pg] memory` in the project's
+  `.roommates.toml`), and the tmpfs counts against it. Postgres runs with `fsync`,
+  `synchronous_commit` and `full_page_writes` off: it's a test database. The WAL is kept small
+  (`max_wal_size=128MB`): it sits in the same tmpfs, and Postgres' default 1 GB would take half
+  of a 1 GB cap.
 - The port comes from `port_min`..`port_max` (55400-55499), bound to 127.0.0.1 only, skipping
   ports in use and ports other test-pg containers hold. Port picking is serialised with a lock,
   so two sessions starting at once don't pick the same one.
@@ -172,6 +175,26 @@ test-pg start --name billing --db billing_test    # a second one, by name
 ```
 
 `start` and `stop` take `--dry-run`, which prints the engine commands.
+
+**When the database outgrows its memory cap.** The kernel kills a postgres process inside the
+container. Postgres restarts, so the container keeps running, but every open connection drops and
+the session sees `server closed the connection unexpectedly`, which looks like a bug in its own
+code. The data, the WAL and `shared_buffers` all count against the cap, and Docker's default
+swap allowance (as much again as the cap) fills up first. test-pg reads the container's kill count from its memory cgroup
+(`memory.events` on cgroup v2, `memory.oom_control` on v1), one `exec` per running container:
+
+```
+$ test-pg ls
+test-pg: a database outgrew its memory cap and postgres was killed; raise [dev.test_pg] memory (or [test_pg] memory in .roommates.toml), then test-pg stop and start again
+NAME                               SESSION    PORT   DB           AGE    STATUS
+roommates-test-pg-4f2a91c0         4f2a91c0*  55400  test         0.4    running, 1 killed for memory
+```
+
+`test-pg dsn` and a `test-pg start` that reuses the container say the same on stderr, and `start`
+says so when it replaces a container that was stopped for memory. `ls --json` has `oom_kills`
+(`null` when the cgroup can't be read) and `oom_killed` (the engine's flag). The cap is set when
+the container is created, so after raising it, `test-pg stop` and start again. mem-watch (memory
+module) names the test-pg container in its OOM log line and notification.
 
 Outside Claude Code, every plain terminal shares one database (`roommates-test-pg-manual`), so a
 bare `test-pg stop` there is refused (exit 2) with a list of the containers started outside a
@@ -252,11 +275,14 @@ entry. Nothing else runs.
   untracked process); `test-pg` against a fake engine; `pg-mcp` config and secret handling with
   a fake interpreter.
 - With Docker available, an integration test starts a real test-pg container (checks the tmpfs
-  mount, the memory cap, the 127.0.0.1 binding, the migration and reuse), installs postgres-mcp
+  mount, the memory cap, the WAL setting, the memory-kill count, the 127.0.0.1 binding, the
+  migration and reuse), installs postgres-mcp
   into a temporary uv tool dir, serves it with `pg-mcp serve` in restricted mode, and over HTTP
   runs a `SELECT`, has an `INSERT` and an `EXPLAIN ANALYZE DELETE` refused, runs an
   `EXPLAIN ANALYZE SELECT`, and gets `421` for a foreign `Host` header. In CI the container half
   runs on Linux; the `pg-mcp` half needs `uv`, which CI doesn't install, so it skips there.
   macOS CI has no Docker, so both skip.
 - Not run anywhere yet: Podman (the commands are Docker-compatible, but untested), macOS (port
-  owners there come from `lsof`, which no test has exercised), and the generated services.
+  owners there come from `lsof`, which no test has exercised), and the generated services. The
+  memory-kill count was checked by hand on Docker 28 with cgroup v2 (WSL2); the cgroup v1 file
+  and Podman are only covered by the fake engine.

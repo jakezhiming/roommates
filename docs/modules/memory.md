@@ -206,7 +206,11 @@ something out, and on WSL2 the whole VM can freeze before Linux's OOM killer act
   job (same pid and start time) is still there at the next run. Jobs under `kill_min_job_gb` (1)
   are left alone;
 - **reports OOM kills** logged since the last run (kernel and earlyoom, from `journalctl`, or
-  `dmesg` if your user may read it).
+  `dmesg` if your user may read it). When a kill happened inside a test-pg container (its memory
+  cgroup is a Docker or Podman container with the `roommates.test-pg` label), the log line and
+  the notification name the container: its test database outgrew its own memory cap, the machine
+  didn't run out. That costs one `docker inspect` per container named, and only when there was a
+  kill.
 
 An *agent job* is a Bash tool shell (Claude Code runs each command in `bash -c 'source
 .../shell-snapshots/snapshot-*.sh ... eval ...'`) plus everything under it in the same Unix

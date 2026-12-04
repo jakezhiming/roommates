@@ -78,6 +78,10 @@ def test_test_pg_real_container(real_pg):
     assert subprocess.run(["docker", "inspect", "-f", fmt, container], capture_output=True, text=True).stdout.split() == [str(2**30), "1"]
     assert subprocess.run(["docker", "port", container, "5432/tcp"], capture_output=True, text=True).stdout.split() == [f"127.0.0.1:{port}"]
     assert psql(container, "SELECT count(*) FROM items") == "0"  # the migration ran
+    assert psql(container, "SHOW max_wal_size") == "128MB"  # the WAL shares the memory cap
+    # The container's cgroup is readable, and nothing has been killed for memory.
+    rows = json.loads(cli(env, "test-pg", "ls", "--json").stdout)
+    assert [(r["oom_kills"], r["oom_killed"], r["memory"]) for r in rows if r["name"] == container] == [(0, False, "1g")]
 
     psql(container, "INSERT INTO items VALUES (1), (2)")
     again = cli(env, "test-pg", "start", "--name", name)

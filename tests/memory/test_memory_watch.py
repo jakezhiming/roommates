@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import signal
+import subprocess
 
 import memcore
 import pytest
@@ -127,6 +128,7 @@ class FakeWorld(mw.Watch):
         self.clock = Clock(NOW)
         self.pid, self.session_id = pid, session_id
         self.killed, self.notes, self.logs, self.oom = [], [], [], []
+        self.containers, self.inspected = {}, []
         self.state = {}
         self.turns = {}
 
@@ -165,6 +167,10 @@ class FakeWorld(mw.Watch):
 
     def oom_events(self, since):
         return self.oom
+
+    def test_pg_container(self, engine, cid):
+        self.inspected.append((engine, cid))
+        return self.containers.get(cid, "")
 
     def load_state(self):
         return dict(self.state)
@@ -501,6 +507,49 @@ def test_oom_events_notify():
     lines = mw.check(w)
     assert lines == ["OOM kill since last check: Out of memory: Killed process 4242 (node) total-vm:1kB"]
     assert w.notes[0][0] == "Memory: a process was OOM-killed"
+
+
+def test_oom_in_a_test_pg_container_names_it():
+    pg, other = "3" * 64, "9" * 64
+    memcg = "oom-kill:constraint=CONSTRAINT_MEMCG,nodemask=(null),oom_memcg=/system.slice/docker-{}.scope,task=postgres,pid=1"
+    w = watch_world(10.0)
+    w.containers = {pg: "roommates-test-pg-4f2a91c0"}
+    w.oom = [
+        memcg.format(pg),
+        "Memory cgroup out of memory: Killed process 1 (postgres)",
+        memcg.format(pg),
+        f"oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/machine.slice/libpod-{other}.scope,task=node",
+    ]
+    lines = mw.check(w)
+    assert w.inspected == [("docker", pg), ("podman", other)]  # once per container
+    assert lines[0].startswith("OOM kill since last check (test-pg container roommates-test-pg-4f2a91c0): oom-kill:")
+    assert lines[1].startswith("OOM kill since last check: Memory cgroup") and lines[3].startswith("OOM kill since last check: oom-kill")
+    title, body = w.notes[0]
+    assert body.startswith("test-pg database roommates-test-pg-4f2a91c0 outgrew its memory cap: raise [dev.test_pg] memory.")
+
+
+def test_oom_without_a_container_inspects_nothing():
+    w = watch_world(10.0)
+    w.oom = ["oom-kill:constraint=CONSTRAINT_MEMCG,oom_memcg=/user.slice/user-1000.slice,task=node"]
+    mw.check(w)
+    assert w.inspected == [] and not w.notes[0][1].startswith("test-pg")
+
+
+def test_test_pg_container_reads_the_label(monkeypatch):
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, out[argv[-1]], "")
+
+    out = {"a": "1 /roommates-test-pg-x\n", "b": "<no value> /immich_postgres\n", "c": ""}
+    monkeypatch.setattr(mw.subprocess, "run", run)
+    monkeypatch.setattr(mw.rc, "which", lambda n: "/usr/bin/" + n)
+    w = mw.Watch({})
+    assert [w.test_pg_container("docker", c) for c in "abc"] == ["roommates-test-pg-x", "", ""]
+    assert calls[0][:3] == ["/usr/bin/docker", "inspect", "-f"]
+    monkeypatch.setattr(mw.rc, "which", lambda n: None)
+    assert w.test_pg_container("podman", "a") == ""
 
 
 def test_oom_events_parsing():
