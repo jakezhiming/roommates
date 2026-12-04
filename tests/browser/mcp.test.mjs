@@ -9,7 +9,7 @@ import { appendFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import {
-  HERE, PLUGIN, PYTHON, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, portOpen, rawPage, readLease, sleep,
+  HERE, PLUGIN, PYTHON, bounded, browserLock, findChromium, fixtureServer, freePort, launchChromium, mcpClient, portOpen, rawPage, readLease, sleep,
   tempEnv, waitFor,
 } from './helpers.mjs';
 
@@ -72,14 +72,14 @@ describe('the real Playwright MCP over HTTP', { skip }, () => {
   after(async () => {
     humanA?.close();
     humanB?.close();
-    await a?.close();
-    await b?.close();
+    await bounded('closing MCP session A', () => a?.close());
+    await bounded('closing MCP session B', () => b?.close());
     if (server && server.exitCode === null) {
       server.kill('SIGTERM');
       await Promise.race([new Promise((r) => server.once('exit', r)), sleep(3000)]);
     }
-    await fx?.close();
-    await chrome?.close();
+    await bounded('closing the fixture server', () => fx?.close());
+    await bounded('closing Chromium', () => chrome?.close(), 15000);
     E?.cleanup();
   });
 

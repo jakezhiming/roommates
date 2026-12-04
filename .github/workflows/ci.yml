@@ -85,6 +85,8 @@ jobs:
     # Skipped while the repo is private (see the test job); scripts/check runs it locally.
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
+    # A run takes about 3 minutes; this stops a hang long before GitHub's 6-hour limit.
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: tests/browser
